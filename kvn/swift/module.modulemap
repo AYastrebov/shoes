@@ -1,0 +1,4 @@
+module ShoesFFI {
+    header "shoes.h"
+    export *
+}
