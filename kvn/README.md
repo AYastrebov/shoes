@@ -17,11 +17,7 @@ we ship.
 
 ## Rebasing
 
-    git fetch upstream
-    git checkout kvn
-    git rebase --no-update-refs upstream/master
-    kvn/scripts/check.sh
-    git push --force-with-lease origin kvn
+`fork/rebase.sh` does it, together with the `panel` branch: see `fork/README.md`.
 
 Upstream's files contain only these lines of the KVN layer. If one is lost in a conflict, put it back
 in the place described:
@@ -50,32 +46,17 @@ CI finds what a rebase missed of these.
 
 `src/vpn/tunnel.rs` also uses `hooks::network_changes()`, but is ours.
 
-### When a feature branch changed
+### When SSTP or OpenConnect changed
 
-`LAST` is the last commit that the new ones replace.
-
-For AmneziaWG and Phobos, with `LAST` being the commit before `Add SSTP and OpenConnect clients`:
-
-    git rebase --no-update-refs --onto origin/feat/amnezia-phobos LAST kvn
-
-For SSTP and OpenConnect, with `LAST` being `Add SSTP and OpenConnect clients`:
+With `LAST` being the commit `Add SSTP and OpenConnect clients`:
 
     git checkout --detach LAST~
     git cherry-pick $(git merge-base upstream/master origin/feat/sstp-openconnect)..origin/feat/sstp-openconnect
     git rebase --no-update-refs --onto HEAD LAST kvn
+    git push --force-with-lease origin kvn
 
-Both features add dependencies in the same place in `Cargo.toml`. Keep both.
-
-### When upstream merged a feature
-
-Drop its commits. For AmneziaWG and Phobos, with `LAST` as above:
-
-    git rebase --no-update-refs --onto upstream/master LAST kvn
-
-### When upstream updated gotatun
-
-AmneziaWG and Phobos need our fork of it. Merge cfal/gotatun into its `feat/amnezia-phobos` branch,
-then set `rev` in `Cargo.toml` to the result. `DEPENDENCIES.md` says more.
+`fork/README.md` has the same for AmneziaWG and Phobos. Both add dependencies in the same place in
+`Cargo.toml`. Keep both.
 
 ## Building
 
