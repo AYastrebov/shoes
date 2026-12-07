@@ -436,6 +436,8 @@ pub enum ClientProxyConfig {
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
     #[serde(alias = "tuicv5")]
     Tuic(super::quic_client::TuicClientConfig),
+    Sstp(Box<crate::vpn::config::SstpClientConfig>),
+    Openconnect(Box<crate::vpn::config::OpenConnectClientConfig>),
     Http {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         username: Option<String>,
@@ -621,6 +623,8 @@ impl ClientProxyConfig {
             ClientProxyConfig::Wireguard(_) => "WireGuard",
             ClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ClientProxyConfig::Tuic(_) => "TUIC",
+            ClientProxyConfig::Sstp(_) => "SSTP",
+            ClientProxyConfig::Openconnect(_) => "OpenConnect",
             ClientProxyConfig::Http { .. } => "HTTP",
             ClientProxyConfig::Socks { .. } => "SOCKS5",
             ClientProxyConfig::Shadowsocks { .. } => "Shadowsocks",
@@ -707,6 +711,8 @@ pub enum ResolvedClientProxyConfig {
     Wireguard(Box<crate::config::resolved::ResolvedWireguardClientConfig>),
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
     Tuic(super::quic_client::TuicClientConfig),
+    Sstp(Box<crate::vpn::config::SstpClientConfig>),
+    Openconnect(Box<crate::vpn::config::OpenConnectClientConfig>),
     Http {
         #[serde(skip_serializing_if = "Option::is_none")]
         username: Option<String>,
@@ -829,6 +835,8 @@ impl ResolvedClientProxyConfig {
             ResolvedClientProxyConfig::Wireguard(_) => "WireGuard",
             ResolvedClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ResolvedClientProxyConfig::Tuic(_) => "TUIC",
+            ResolvedClientProxyConfig::Sstp(_) => "SSTP",
+            ResolvedClientProxyConfig::Openconnect(_) => "OpenConnect",
             ResolvedClientProxyConfig::Http { .. } => "HTTP",
             ResolvedClientProxyConfig::Socks { .. } => "SOCKS5",
             ResolvedClientProxyConfig::Shadowsocks { .. } => "Shadowsocks",

@@ -38,6 +38,8 @@ fn client_protocol(
         ClientProxyConfig::Direct => ResolvedClientProxyConfig::Direct,
         ClientProxyConfig::Hysteria2(config) => ResolvedClientProxyConfig::Hysteria2(config),
         ClientProxyConfig::Tuic(config) => ResolvedClientProxyConfig::Tuic(config),
+        ClientProxyConfig::Sstp(config) => ResolvedClientProxyConfig::Sstp(config),
+        ClientProxyConfig::Openconnect(config) => ResolvedClientProxyConfig::Openconnect(config),
         ClientProxyConfig::Wireguard(config) => {
             ResolvedClientProxyConfig::Wireguard(Box::new(ResolvedWireguardClientConfig {
                 settings: super::types::wireguard::WireguardClientRecord {
