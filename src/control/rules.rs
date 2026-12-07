@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use super::catalog::RuleDescription;
 use super::flows::{FlowContext, FlowRegistry};
+use super::peers::PeerTable;
 use crate::config::client_visit::sorted_targets;
 use crate::config::{
     ResolvedConfig, ResolvedRuleConfig, ResolvedServerProxyConfig, ValidatedConfigs,
@@ -22,6 +23,7 @@ impl Builder {
         inbound: &str,
         scope: &str,
         protocol: &str,
+        peers: Option<&Arc<PeerTable>>,
     ) {
         for rule in rules.iter_mut() {
             let mut description = rule
@@ -47,6 +49,7 @@ impl Builder {
                     inbound: inbound.into(),
                     scope: scope.into(),
                     protocol: protocol.into(),
+                    peers: peers.cloned(),
                 }));
             }
             self.rules.push(serde_json::json!({
@@ -73,13 +76,13 @@ impl Builder {
             // Project inherited contexts without rebuilding shared routing pools or counters.
             let mut effective = inherited.clone();
             let first = self.rules.len();
-            self.project_rules(&mut effective, inbound, scope, inbound_type(protocol));
+            self.project_rules(&mut effective, inbound, scope, inbound_type(protocol), None);
             for rule in &mut self.rules[first..] {
                 rule["shoes"]["inherited"] = serde_json::json!(true);
             }
             self.project_protocol(protocol, inbound, scope, &effective);
         } else {
-            self.project_rules(rules, inbound, scope, inbound_type(protocol));
+            self.project_rules(rules, inbound, scope, inbound_type(protocol), None);
             self.project_protocol(protocol, inbound, scope, rules);
         }
     }
@@ -211,22 +214,25 @@ pub fn attach(
                     &inbound,
                     "root",
                     inbound_type(&server.protocol),
+                    None,
                 );
                 builder.project_protocol(&mut server.protocol, &inbound, "root", &server.rules);
             }
             ResolvedConfig::TunServer(tun) => {
                 let inbound = tun.name.clone().unwrap_or_else(|| format!("tun-{index}"));
-                builder.project_rules(&mut tun.rules, &inbound, "root", "Tun");
+                builder.project_rules(&mut tun.rules, &inbound, "root", "Tun", None);
             }
         }
     }
     for endpoint in &mut validated.wireguard_endpoints {
         if let Some(inbound) = &mut endpoint.inbound {
+            let peers = Arc::new(PeerTable::new(&endpoint.peers)?);
             builder.project_rules(
                 &mut inbound.rules,
                 inbound.name.as_deref().unwrap_or(&endpoint.id),
                 "wireguard",
                 "WireGuard",
+                Some(&peers),
             );
         }
     }

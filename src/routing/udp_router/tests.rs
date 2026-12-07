@@ -369,6 +369,7 @@ async fn cancelled_expired_session_drops_blocked_shutdown() {
         inbound: "test".into(),
         scope: "root".into(),
         protocol: "Socks5".into(),
+        peers: None,
     }
     .register(
         "udp",
@@ -466,6 +467,7 @@ async fn new_session_cancellation_wakes_behind_a_blocked_sibling_response() {
             inbound: "test".into(),
             scope: "root".into(),
             protocol: "Socks5".into(),
+            peers: None,
         }
         .register(
             "udp",

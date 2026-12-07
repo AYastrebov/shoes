@@ -12,7 +12,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
-const SECRET: &str = "controller-test-secret";
+pub(crate) const SECRET: &str = "controller-test-secret";
 
 #[tokio::test]
 async fn controller_accept_recovers_after_descriptor_exhaustion() {
@@ -140,7 +140,12 @@ where
     .unwrap()
 }
 
-async fn api(address: SocketAddr, method: &str, path: &str, body: Value) -> (u16, Value) {
+pub(crate) async fn api(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (u16, Value) {
     let stream = TcpStream::connect(address).await.unwrap();
     let (status, _, value) = request_io(
         stream,
