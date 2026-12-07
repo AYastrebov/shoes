@@ -24,6 +24,9 @@ pub(crate) fn create_proxy_connector(
     if config.protocol.is_native_quic() {
         return Ok(Some(Box::new(crate::quic_client::Client::new(config)?)));
     }
+    if let Some(vpn) = crate::vpn::connector(&config, &resolver)? {
+        return Ok(Some(vpn));
+    }
     Ok(ProxyConnectorImpl::from_config(config, resolver)?
         .map(|connector| Box::new(connector) as Box<dyn ProxyConnector>))
 }
