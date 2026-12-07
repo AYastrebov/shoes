@@ -210,7 +210,8 @@ public final class ShoesEngine: Sendable {
         return message.isEmpty ? nil : message
     }
 
-    /// `shoes_set_log_file`. Appends, without limit.
+    /// `shoes_set_log_file`. Appends; at 4 MiB the file becomes
+    /// `<path>.1` and a new one is started.
     public func setLogFile(_ path: String) throws {
         let rc = shoes_set_log_file(path)
         guard rc == 0 else { throw ShoesError.engine("shoes_set_log_file returned \(rc)") }

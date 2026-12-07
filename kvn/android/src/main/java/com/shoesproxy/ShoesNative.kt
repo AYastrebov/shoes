@@ -53,7 +53,8 @@ object ShoesNative {
     external fun getVersion(): String
 
     /**
-     * Also writes the log to a file. It is appended to, without limit.
+     * Also writes the log to a file. It is appended to; at 4 MiB it becomes
+     * `<path>.1` and a new one is started.
      *
      * @return 0 on success, -1 on error
      */
