@@ -539,6 +539,28 @@ async fn a_network_change_ends_the_session() {
     assert_eq!(server.stats.sessions.load(Ordering::SeqCst), 2);
 }
 
+/// The same, as the app reports it. In a process of its own, as it reaches every session there.
+#[tokio::test]
+async fn a_reported_network_change_ends_the_session() {
+    const CHILD: &str = "SHOES_OPENCONNECT_NETWORK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        shoes_test_support::isolated::run_isolated(
+            "vpn::openconnect::tests::a_reported_network_change_ends_the_session",
+            CHILD,
+            "1",
+        );
+        return;
+    }
+    let server = testing::start(Options::default()).await;
+    let connector = connector(&server);
+    tcp_echo(&connector, b"first").await.unwrap();
+    assert_eq!(crate::kvn::hooks::network_changed(), 1);
+    connector.wait_until_dead().await;
+    assert_eq!(crate::kvn::hooks::network_changed(), 0);
+    tcp_echo(&connector, b"second").await.unwrap();
+    assert_eq!(server.stats.sessions.load(Ordering::SeqCst), 2);
+}
+
 /// The outbound going away says goodbye: a DISCONNECT with the user
 /// reason, so the server frees the session.
 #[tokio::test]

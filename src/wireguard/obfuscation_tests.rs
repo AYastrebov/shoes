@@ -372,6 +372,44 @@ async fn phobos_relay_drops_without_initiation() {
     relay.task.abort();
 }
 
+/// The relay forgets the client, as a Phobos server does one that has moved. In a process of its
+/// own, as the report reaches every endpoint there.
+#[tokio::test]
+async fn phobos_recovers_from_a_reported_network_change() {
+    const CHILD: &str = "SHOES_PHOBOS_NETWORK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        shoes_test_support::isolated::run_isolated(
+            "wireguard::obfuscation_tests::phobos_recovers_from_a_reported_network_change",
+            CHILD,
+            "1",
+        );
+        return;
+    }
+    let server_port = free_port();
+    let server = format!("127.0.0.1:{server_port}").parse().unwrap();
+    let relay = phobos_relay(phobos_config("stun"), server).await;
+    let mut parsed: Vec<Value> = serde_yaml::from_str(&pair_config(server_port)).unwrap();
+    let protocol = &mut parsed[1]["client_chains"][0];
+    protocol["address"] = json!(relay.address.to_string());
+    protocol["protocol"]["phobos"] = json!({"key": PHOBOS_KEY, "masking": "stun"});
+    let mut configs = validate(&serde_yaml::to_string(&parsed).unwrap()).unwrap();
+    let prepared = Prepared::new(&mut configs).await.unwrap();
+    let mut running = start_prepared(&prepared).await;
+    let connector = prepared.endpoints[CLIENT].connector.as_ref();
+    let (tcp, udp, _servers) = echo_servers(false).await;
+    check_echo(connector, tcp, udp).await;
+
+    relay.initiated.lock().clear();
+    // The server of the pair is an endpoint too.
+    assert_eq!(crate::kvn::hooks::network_changed(), 2);
+    tokio::time::timeout(Duration::from_secs(5), check_echo(connector, tcp, udp))
+        .await
+        .expect("Phobos must recover without waiting for a rekey");
+    assert_eq!(relay.initiated.lock().len(), 1);
+    running.stop().await;
+    relay.task.abort();
+}
+
 /// A VLESS UDP stand-in for a `peer_client_chain` hop. Each association gets its own UDP
 /// socket, so a reconnect reaches the Phobos relay from a new source port. `kick` ends every
 /// open association, which the detour sees as EOF and redials.
