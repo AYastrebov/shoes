@@ -2,7 +2,6 @@
 //!
 //! This module contains platform-independent code that both iOS and Android use.
 
-use std::fs::OpenOptions;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -106,7 +105,7 @@ impl Drop for ServerTasks {
 pub fn setup_log_file(path_str: &str) -> i32 {
     let _setup = LOG_FILE_SETUP.lock();
     let file_mutex = LOG_FILE.get_or_init(|| parking_lot::Mutex::new(None));
-    let file = match OpenOptions::new().create(true).append(true).open(path_str) {
+    let file = match crate::kvn::RotatingFile::open(path_str) {
         Ok(file) => file,
         Err(_) => return -1,
     };
