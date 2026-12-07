@@ -29,3 +29,5 @@ mod session;
 
 #[cfg(all(test, unix))]
 mod config_tests;
+#[cfg(all(test, unix))]
+mod refusal_tests;

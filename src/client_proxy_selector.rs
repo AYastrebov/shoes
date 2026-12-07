@@ -22,6 +22,9 @@ use crate::resolver::{Resolver, resolve_location};
 use crate::rules::Compiler;
 use crate::rules::{Outcome, Predicate, Traffic, domain};
 
+#[path = "kvn/refusal.rs"]
+mod kvn;
+
 /// Cache key for routing decisions.
 /// We cache based on the destination address and port.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
