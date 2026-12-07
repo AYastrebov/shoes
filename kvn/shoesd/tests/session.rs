@@ -1,5 +1,5 @@
 //! A real session: needs to be root or an administrator and, on Windows, `wintun.dll` beside the
-//! test. It leaves the routes of the host alone.
+//! test. Of the host's routes, it only adds one to [`THROUGH_TUN`], which goes with the device.
 
 use std::{
     io::{Read, Write},
@@ -42,6 +42,17 @@ fn echo() -> u16 {
         }
     });
     port
+}
+
+/// On macOS, only the daemon adds routes, in this way. Elsewhere, the device has one to its network.
+#[cfg(target_os = "macos")]
+fn add_route(interface: &str) {
+    let status = std::process::Command::new("/sbin/route")
+        .args(["-q", "-n", "add", "-inet", THROUGH_TUN])
+        .args(["-interface", interface])
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 /// Whether the host would use the device, without which nothing else can work.
@@ -114,6 +125,8 @@ fn carries_traffic() {
         })
         .unwrap();
         assert!(!session.interface().is_empty());
+        #[cfg(target_os = "macos")]
+        add_route(session.interface());
         check_route();
         exchange_tcp();
         exchange_udp();
