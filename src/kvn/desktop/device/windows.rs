@@ -1,10 +1,22 @@
 use std::{
     io,
     sync::{Arc, OnceLock},
+    thread,
+    time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
-use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE};
+use windows_sys::Win32::{
+    Foundation::{ERROR_BUFFER_OVERFLOW, HANDLE, NO_ERROR, WIN32_ERROR},
+    NetworkManagement::{
+        IpHelper::{
+            GetIpInterfaceEntry, GetUnicastIpAddressEntry, MIB_IPINTERFACE_ROW,
+            MIB_UNICASTIPADDRESS_ROW, SetIpInterfaceEntry,
+        },
+        Ndis::NET_LUID_LH,
+    },
+    Networking::WinSock::{AF_INET, IpDadStatePreferred},
+};
 use wintun_bindings::{Adapter, Error, Packet, Session, UnsafeHandle, Wintun};
 
 use super::{ADDRESS, NAME, NETMASK};
@@ -19,6 +31,9 @@ use crate::kvn::{
 /// As much as WireGuard for Windows has.
 const RING_CAPACITY: u32 = 8 * 1024 * 1024;
 
+/// Longer than Windows takes to find out whether another host has an address.
+const ADDRESS_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Removed when dropped, once the session has released it too.
 pub(in crate::kvn::desktop) struct Device(OwnedFd);
 
@@ -29,8 +44,14 @@ impl Device {
         let id = u128::from_le_bytes(*hash.as_bytes().first_chunk().unwrap());
         let adapter = Adapter::create(&wintun()?, NAME, "shoes", Some(id))?;
         adapter.set_mtu(mtu.into())?;
+        // wintun-bindings has another version of windows-sys. SAFETY: Both are 64 bits.
+        let luid = NET_LUID_LH {
+            Value: unsafe { adapter.get_luid().Value },
+        };
+        skip_duplicate_detection(luid)?;
         adapter.set_network_addresses_tuple(ADDRESS.into(), NETMASK.into(), None)?;
         let session = adapter.start_session(RING_CAPACITY)?;
+        wait_for_address(luid);
         let tunnel = Tunnel {
             event: session.get_read_wait_event()?,
             received: Mutex::default(),
@@ -46,6 +67,53 @@ impl Device {
     /// The configuration, using this device.
     pub(in crate::kvn::desktop) fn configure(&self, config: &str) -> io::Result<String> {
         session::with_device_fd(config, self.0.as_raw_fd())
+    }
+}
+
+fn check(code: WIN32_ERROR) -> io::Result<()> {
+    match code {
+        NO_ERROR => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
+}
+
+/// Otherwise Windows would look for another host with our address for some seconds, and not use
+/// it until then. There is no other host.
+fn skip_duplicate_detection(luid: NET_LUID_LH) -> io::Result<()> {
+    let mut row = MIB_IPINTERFACE_ROW {
+        Family: AF_INET,
+        InterfaceLuid: luid,
+        ..Default::default()
+    };
+    check(unsafe { GetIpInterfaceEntry(&mut row) })?;
+    row.DadTransmits = 0;
+    // Has to be 0 for IPv4.
+    row.SitePrefixLength = 0;
+    check(unsafe { SetIpInterfaceEntry(&mut row) })
+}
+
+/// Until Windows uses our address, connections would go past the device.
+fn wait_for_address(luid: NET_LUID_LH) {
+    let mut row = MIB_UNICASTIPADDRESS_ROW {
+        InterfaceLuid: luid,
+        ..Default::default()
+    };
+    row.Address.Ipv4.sin_family = AF_INET;
+    row.Address.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ADDRESS.octets());
+    let deadline = Instant::now() + ADDRESS_TIMEOUT;
+    loop {
+        let result = check(unsafe { GetUnicastIpAddressEntry(&mut row) });
+        if result.is_ok() && row.DadState == IpDadStatePreferred {
+            return;
+        }
+        if Instant::now() > deadline {
+            log::warn!(
+                "TUN device: its address is not in use: {result:?}, {}",
+                row.DadState
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
