@@ -1,0 +1,5 @@
+/output/
+/android/.gradle/
+/android/build/
+/android/local.properties
+/android/src/main/jniLibs/
