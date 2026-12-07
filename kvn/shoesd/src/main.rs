@@ -103,7 +103,7 @@ fn usage() -> String {
         "shoesd {}\n\
          \n\
          USAGE:\n    \
-             shoesd run [--socket <path>] [--state <path>] [--group <name>]\n    \
+             shoesd run [--socket <path>] [--state <path>] [--group <name>] [--log <path>]\n    \
              shoesd install [--socket <path>] [--state <path>] [--group <name>]\n    \
              shoesd uninstall\n\
          \n\
@@ -113,6 +113,7 @@ fn usage() -> String {
              --group <name>   Group allowed to connect\n                     \
                               (run: default {DEFAULT_GROUP}; install: detected\n                     \
                               from wheel/sudo/adm unless given)\n    \
+             --log <path>     run: log to this file, rotated, instead of stderr\n    \
              -V, --version    Print version and exit\n",
         VERSION,
         default_socket_path().display(),
@@ -134,12 +135,16 @@ struct RunArgs {
     /// flag at all, so the one value a Fedora administrator is most likely to
     /// type would be the one silently re-derived.
     group: Option<String>,
+    /// The file to log to instead of stderr. `run` only: `install` decides for
+    /// the job it writes.
+    log_path: Option<std::path::PathBuf>,
 }
 
 fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
     let mut socket_path = default_socket_path();
     let mut state_path = default_state_path();
     let mut group: Option<String> = None;
+    let mut log_path = None;
 
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
@@ -163,6 +168,13 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
                         .clone(),
                 );
             }
+            "--log" => {
+                log_path = Some(
+                    rest.next()
+                        .ok_or_else(|| "--log needs a path".to_string())?
+                        .into(),
+                );
+            }
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
@@ -171,6 +183,7 @@ fn parse_run_args(args: &[String]) -> Result<RunArgs, String> {
         socket_path,
         state_path,
         group,
+        log_path,
     })
 }
 
@@ -179,12 +192,19 @@ fn main() -> ExitCode {
 
     match args.first().map(String::as_str) {
         Some("run") => match parse_run_args(&args[1..]) {
-            Ok(run) => run_daemon(run, None, || {}),
+            Ok(run) => {
+                let log_path = run.log_path.clone();
+                run_daemon(run, log_path.as_deref(), || {})
+            }
             Err(e) => {
                 eprintln!("shoesd: {e}\n\n{}", usage());
                 ExitCode::FAILURE
             }
         },
+        Some("install") if args.iter().any(|arg| arg == "--log") => {
+            eprintln!("shoesd: install takes no --log\n\n{}", usage());
+            ExitCode::FAILURE
+        }
         // `install` takes the same arguments as `run`, because they are what
         // it writes into the plist -- the job launchd starts must be the one
         // the operator asked for.
@@ -257,9 +277,9 @@ fn report(what: &str, result: std::io::Result<()>) -> ExitCode {
 /// `service::serve`. A no-op for `run`; the Windows SCM wrapper reports
 /// RUNNING from it.
 ///
-/// `log_file` is where the log also goes, when stderr reaches nobody: `None`
-/// for `run` and under launchd or systemd, which keep stderr; the Windows
-/// service's log file otherwise.
+/// `log_file` is where the log goes instead of stderr: the Windows service,
+/// where stderr reaches nobody, and the launchd job, whose stderr is a file
+/// launchd never rotates. systemd's journal takes stderr and bounds itself.
 fn run_daemon(
     args: RunArgs,
     log_file: Option<&std::path::Path>,
@@ -281,19 +301,18 @@ fn run_daemon(
     // still sees why a start failed. The ring is bounded, which is what makes
     // its memory a number chosen here rather than a leak.
     let logs = std::sync::Arc::new(logs::BroadcastLogWriter::new(LOG_BACKLOG));
-    let mut writers: Vec<Box<dyn shoes::logging::LogWriter>> = vec![
-        Box::new(shoes::logging::StderrWriter),
-        Box::new(SharedLogWriter(logs.clone())),
-    ];
-    // A file only where nothing captures stderr -- the Windows service; launchd
-    // and systemd already keep it. Not fatal if it cannot be opened: the
-    // daemon still runs, and stderr still gets the reason.
-    if let Some(path) = log_file {
-        match shoes::kvn::desktop::log_file(path) {
-            Ok(writer) => writers.push(Box::new(writer)),
-            Err(e) => eprintln!("shoesd: could not open {}: {e}", path.display()),
-        }
-    }
+    // Not fatal if the file cannot be opened: the daemon still runs, and
+    // stderr gets the reason and the log.
+    let output: Box<dyn shoes::logging::LogWriter> =
+        match log_file.map(|path| (path, shoes::kvn::desktop::log_file(path))) {
+            Some((_, Ok(writer))) => Box::new(writer),
+            Some((path, Err(e))) => {
+                eprintln!("shoesd: could not open {}: {e}", path.display());
+                Box::new(shoes::logging::StderrWriter)
+            }
+            None => Box::new(shoes::logging::StderrWriter),
+        };
+    let writers = vec![output, Box::new(SharedLogWriter(logs.clone()))];
     if let Err(e) = shoes::logging::init_multi_logger(
         writers,
         vec![shoes::logging::Directive {
@@ -315,7 +334,7 @@ fn run_daemon(
             Ok(pair) => pair,
             // Logged rather than printed: the logger is up by now, and under
             // the Windows SCM stderr reaches nobody -- the log file is where
-            // a failed start has to explain itself. Stderr still gets it.
+            // a failed start has to explain itself.
             Err(e) => {
                 log::error!("could not start the supervisor: {e}");
                 return ExitCode::FAILURE;
@@ -590,6 +609,16 @@ mod tests {
         .expect("both flags are supported");
         assert_eq!(args.socket_path, std::path::Path::new("/tmp/x.sock"));
         assert_eq!(args.group.as_deref(), Some("staff"));
+        assert_eq!(args.log_path, None, "stderr unless a file is named");
+    }
+
+    #[test]
+    fn run_takes_a_log_file() {
+        let args = parse_run_args(&["--log".into(), "/tmp/x.log".into()]).unwrap();
+        assert_eq!(
+            args.log_path.as_deref(),
+            Some(std::path::Path::new("/tmp/x.log"))
+        );
     }
 
     /// A flag whose value is missing must not silently take the default: the
@@ -598,6 +627,7 @@ mod tests {
     fn a_flag_without_a_value_is_refused() {
         parse_run_args(&["--socket".into()]).expect_err("--socket needs a path");
         parse_run_args(&["--group".into()]).expect_err("--group needs a name");
+        parse_run_args(&["--log".into()]).expect_err("--log needs a path");
     }
 
     #[test]
