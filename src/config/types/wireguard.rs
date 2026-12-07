@@ -2,7 +2,7 @@ use crate::config::resolved::{
     ResolvedClientChain, ResolvedDnsConfig, ResolvedRuleConfig, ResolvedServerConfig,
     ResolvedWireguardClientConfig, ResolvedWireguardServerConfig,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::collections::HashSet;
 use std::{fmt, io, net::SocketAddr};
 
@@ -215,7 +215,7 @@ impl ResolvedWireguardClientConfig {
 }
 
 impl<C> WireguardServerRecord<C> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn server_id(&self) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
@@ -351,7 +351,7 @@ pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 impl WireguardDeviceConfig {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn can_reach_endpoint(&self, endpoint: SocketAddr) -> bool {
         can_reach_endpoint(self.listen, endpoint)
     }
@@ -403,7 +403,7 @@ struct DeviceValidation<'a> {
 
 impl DeviceValidation<'_> {
     fn validate(&self) -> io::Result<()> {
-        if !cfg!(unix) {
+        if !cfg!(any(unix, windows)) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "WireGuard requires Unix",
@@ -413,7 +413,7 @@ impl DeviceValidation<'_> {
             return Err(invalid("WireGuard requires local addresses and peers"));
         }
         // Invalid blocks report their own error before the exclusion rule is applied.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if let Some(amnezia) = self.amnezia {
                 amnezia.to_gotatun()?;
@@ -453,7 +453,7 @@ impl DeviceValidation<'_> {
                 "WireGuard bind_interface is unsupported on this platform",
             ));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             use gotatun::x25519::{PublicKey, StaticSecret};
             use ipnetwork::IpNetwork;
@@ -528,7 +528,7 @@ impl DeviceValidation<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn can_reach_endpoint(listen: Option<SocketAddr>, endpoint: SocketAddr) -> bool {
     listen.is_none_or(|listen| {
         let listen_ip = listen.ip().to_canonical();

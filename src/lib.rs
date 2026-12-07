@@ -121,12 +121,12 @@ pub mod config;
 pub mod logging;
 
 /// TUN device support for VPN mode.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod tun;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod ip_stack;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod wireguard;
 
 pub mod kvn;

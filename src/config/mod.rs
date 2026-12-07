@@ -31,7 +31,7 @@ pub(crate) mod test_support;
 mod tests;
 mod types;
 mod validate;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod wireguard_devices;
 
 #[cfg(unix)]
