@@ -31,6 +31,9 @@ in the place described:
 | `src/logging/file.rs` | `impl Write` instead of `File` | `FileLogWriter::from_file`, which takes that file |
 | `src/tun/mod.rs` | `hooks::tun_ready()` | when the TUN server is up; without it every start times out |
 | `src/tun/tcp_stack_direct.rs` | `hooks::uploaded()`, `hooks::downloaded()` | where a packet is read from and written to the TUN device |
+| `src/client_proxy_selector.rs` | `mod kvn` | with the imports; `src/kvn/refusal.rs` reads its private fields |
+| `src/tun/tun_server.rs`, `src/tun/mod.rs` | `rules` | in `TunServerConfig`, and set where the TCP stack gets its copy of that |
+| `src/tun/tcp_stack_direct.rs` | `rules.refuses()` | where a SYN gets a socket; without it an app sees a blocked connection open and then close, and does not try another address |
 | `src/wireguard/mod.rs` | `hooks::network_changes()` | the loop of an endpoint that has no `peer_client_chain` |
 
 TUN, WireGuard and the VPNs run on Windows too, which upstream does not have:
