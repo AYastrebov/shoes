@@ -1001,6 +1001,7 @@ fn packet_header(first_byte: u8) -> io::Result<[u8; 4]> {
 }
 
 fn write_packet(fd: RawFd, data: &[u8], packet_information: bool) -> io::Result<()> {
+    crate::kvn::hooks::downloaded(data.len());
     let header = match data.first() {
         Some(first) if packet_information => Some(packet_header(*first)?),
         _ => None,
@@ -1040,6 +1041,7 @@ fn read_nonblocking(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n >= 0 {
+            crate::kvn::hooks::uploaded(n as usize);
             return Ok(n as usize);
         }
         let error = io::Error::last_os_error();
