@@ -472,6 +472,21 @@ impl RunningServers {
     }
 
     async fn stop(&mut self) {
+        self.stop_listeners().await;
+        #[cfg(unix)]
+        self.wireguard.stop().await;
+    }
+
+    /// Stops everything but the WireGuard endpoints that `next` goes on with.
+    async fn retire(&mut self, next: &PreparedServers) {
+        self.stop_listeners().await;
+        #[cfg(unix)]
+        self.wireguard.retire(&next.wireguard).await;
+        #[cfg(not(unix))]
+        let _ = next;
+    }
+
+    async fn stop_listeners(&mut self) {
         if let Some(ntp) = &mut self.ntp {
             ntp.stop().await;
         }
@@ -490,8 +505,6 @@ impl RunningServers {
         for task in self.listeners.drain(..) {
             let _ = task.await;
         }
-        #[cfg(unix)]
-        self.wireguard.stop().await;
         self.reporter = None;
         self.dns_snapshots = None;
     }
@@ -519,7 +532,7 @@ impl RunningServers {
             .start(&mut prepared.dns, &mut self.wireguard)
             .await
         {
-            self.stop().await;
+            self.retire(prepared).await;
             return Err(error);
         }
         for config in &prepared.validated.configs {
@@ -565,7 +578,7 @@ impl RunningServers {
                 {
                     Ok(task) => self.tun.push(task),
                     Err(error) => {
-                        self.stop().await;
+                        self.retire(prepared).await;
                         return Err(error);
                     }
                 }
@@ -579,7 +592,7 @@ impl RunningServers {
             match self.quic_retirements.track(startup).await {
                 Ok(tasks) => self.listeners.extend(tasks),
                 Err(error) => {
-                    self.stop().await;
+                    self.retire(prepared).await;
                     return Err(error);
                 }
             }
@@ -591,11 +604,13 @@ impl RunningServers {
         // Initial synchronization must not consume the listener rebind budget.
         let mut deadline = None;
         loop {
-            let error = match self.start(prepared).await {
+            // Boxed to keep the reload loop's future small enough for a test thread's stack.
+            let error = match Box::pin(self.start(prepared)).await {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-            self.stop().await;
+            // Endpoints left running serve the next attempt, or what is restored.
+            self.retire(prepared).await;
             if error.kind() != io::ErrorKind::AddrInUse {
                 return Err(error);
             }
@@ -640,7 +655,7 @@ impl RunningServers {
         previous: &mut PreparedServers,
         candidate: &mut PreparedServers,
     ) -> io::Result<()> {
-        self.stop().await;
+        self.retire(previous).await;
         candidate
             .certificates
             .retire_unused(&previous.certificates)
@@ -1171,7 +1186,7 @@ async fn run_inner(
             continue;
         }
         let retirement = async {
-            running.stop().await;
+            running.retire(&candidate).await;
             prepared.tcp.retain_shared(&candidate.tcp);
             prepared
                 .certificates

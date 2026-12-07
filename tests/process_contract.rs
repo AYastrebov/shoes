@@ -22,6 +22,10 @@ mod wireguard_support;
 mod wireguard_dns;
 
 #[cfg(unix)]
+#[path = "cases/process_contract/wireguard_reload.rs"]
+mod wireguard_reload;
+
+#[cfg(unix)]
 #[path = "cases/process_contract/fake_dns.rs"]
 mod fake_dns;
 
@@ -243,6 +247,9 @@ async fn wireguard_reload(detour: bool) {
             .unwrap(),
         b"before server reload"
     );
+    // Another MTU restarts the endpoint, unlike a change of its peers or rules.
+    servers[0]["protocol"]["mtu"] = json!(1300);
+    std::fs::write(&server_path, serde_yaml::to_string(&servers).unwrap()).unwrap();
     server.signal(libc::SIGHUP);
     server.wait_for("Servers ready").await;
     // The unchanged client must replace its stale handshake without operator intervention.

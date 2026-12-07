@@ -37,8 +37,10 @@ certificate workers. A successful rollback keeps the process running; if rollbac
 also fails, shoes exits with status 1 rather than serving a partial generation.
 Existing TCP connections begin draining when their old listeners retire, for up
 to `global_settings.reload_grace_secs`. That deadline still applies after rollback.
-TUN, WireGuard, and QUIC services are stopped and restarted; their existing
-sessions are not migrated or restored by rollback.
+TUN and QUIC services, and WireGuard clients, are stopped and restarted; their existing
+sessions are not migrated or restored by rollback. A WireGuard server keeps
+running when only its peers, rules, DNS, or sniffing changed: see
+[WireGuard reloads](/protocols/wireguard/#reloads).
 
 During [managed TUN recovery](/config/tun/#managed-linux-desktop-capture), failed
 reload activation instead leaves workers paused and schedules an accepted-state

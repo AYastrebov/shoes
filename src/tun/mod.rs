@@ -28,6 +28,7 @@
 //!   Use `TunServerConfig::packet_information(true)` if using the socket FD
 //!   directly, or `false` if using the readPackets/writePackets API.
 
+pub(crate) mod inbound_routes;
 mod offload;
 mod retained;
 use crate::ip_stack::{packet, tcp_conn, wake};

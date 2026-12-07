@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reloads keep a WireGuard server running, with its peers' sessions, when only its peers, rules, DNS or sniffing changed. Peers are added, removed and changed in place, and existing flows drain within `reload_grace_secs`. Reloads used to restart every WireGuard server, which cut off its peers until they handshook again. See [WireGuard reloads](https://shoes-rs.github.io/protocols/wireguard/#reloads).
 - Added AmneziaWG 2.0, 3.0 and 3.1 obfuscation to WireGuard servers and clients through an `amnezia` block, and a Phobos client through a `phobos` block. The two are mutually exclusive, and there is no Phobos server. Without an explicit `mtu`, the default 1408 is reduced by `s4` or the masking overhead and clamped to 1280. Phobos clients re-handshake after local network changes on the direct path and after detour reconnects. Per-peer keepalive ranges are not supported yet; see [WireGuard configuration](https://shoes-rs.github.io/protocols/wireguard/#amneziawg).
 - Updated HTTP header validation and ACME dependencies. Configured UTF-8 header values, outbound Hysteria2 password bytes, and the P-256 keys used for ACME accounts, certificates and challenges are unchanged.
 - Updated BLAKE3 to 1.8.9 to fix out-of-bounds reads in AVX2 and AVX-512 assembly. Hashes, VLESS Encryption keys and Shadowsocks subkeys are unchanged.

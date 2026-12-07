@@ -28,6 +28,7 @@ use crate::config::tun::TunResourceLimits;
 use crate::resolver::Resolver;
 use crate::resources::{Budget, BudgetPermit};
 
+use super::inbound_routes::InboundRoutes;
 use super::packet::PacketBuffer;
 use super::udp_handler::{UdpMessage, UdpReader, UdpWriter};
 
@@ -66,8 +67,7 @@ pub struct TunUdpManager {
     reader: UdpReader,
     writer: UdpWriter,
     sessions: LruCache<SocketAddr, Session>,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    routes: InboundRoutes,
     /// Receives responses from destination tasks (across all sessions)
     response_rx: mpsc::Receiver<UdpMessage>,
     /// Cloned into each session, then into each destination task
@@ -128,6 +128,16 @@ impl TunUdpManager {
         resolver: Arc<dyn Resolver>,
         limits: TunResourceLimits,
     ) -> Self {
+        let routes = InboundRoutes::fixed(proxy_selector, resolver);
+        Self::with_routes(reader, writer, routes, limits)
+    }
+
+    pub(crate) fn with_routes(
+        reader: UdpReader,
+        writer: UdpWriter,
+        routes: InboundRoutes,
+        limits: TunResourceLimits,
+    ) -> Self {
         let (response_tx, response_rx) = mpsc::channel(RESPONSE_CHANNEL_SIZE);
         let mut sessions = LruCache::unbounded();
         if let Some(limit) = limits.max_udp_sessions {
@@ -138,8 +148,7 @@ impl TunUdpManager {
             reader,
             writer,
             sessions,
-            proxy_selector,
-            resolver,
+            routes,
             response_rx,
             response_tx,
             destination_slots: Arc::new(Budget::new(limits.max_udp_destinations)),
@@ -269,8 +278,7 @@ impl TunUdpManager {
             peer_addr,
             rx,
             self.response_tx.clone(),
-            self.proxy_selector.clone(),
-            self.resolver.clone(),
+            self.routes.clone(),
             self.destination_slots.clone(),
             self.destinations_per_session,
         ));
@@ -329,8 +337,7 @@ async fn session_task(
     peer_addr: SocketAddr,
     mut rx: mpsc::Receiver<(SocketAddr, QueuedPacket)>,
     response_tx: mpsc::Sender<UdpMessage>,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    routes: InboundRoutes,
     destination_slots: Arc<Budget>,
     destinations_per_session: Option<usize>,
 ) {
@@ -367,10 +374,11 @@ async fn session_task(
                     let Some(permit) = destination_slots.acquire(1) else {
                         continue;
                     };
+                    let (route, lease) = routes.admit(peer_addr.ip());
                     let setup = tokio::time::timeout(
                         WRITE_TIMEOUT,
                         crate::routing::ingress::connect_udp_packet(
-                            &proxy_selector, dest.clone(), &resolver, Some(peer_addr), &packet.payload,
+                            &route.selector, dest.clone(), &route.resolver, Some(peer_addr), &packet.payload,
                         ),
                     )
                     .await
@@ -392,14 +400,20 @@ async fn session_task(
                     };
 
                     let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
-                    let handle = crate::network_tasks::spawn(destination_task(
+                    let destination = destination_task(
                         peer_addr,
                         source_addr,
                         stream,
                         write_rx,
                         response_tx.clone(),
                         permit,
-                    ));
+                    );
+                    let handle = crate::network_tasks::spawn(async move {
+                        tokio::select! {
+                            _ = destination => {}
+                            _ = lease.ended() => {}
+                        }
+                    });
 
                     debug!(
                         "[TunUdpSession {}] Created destination task for {}",

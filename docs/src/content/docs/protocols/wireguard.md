@@ -275,19 +275,38 @@ MTU, `invalid_drops` for malformed or unsupported packets, `udp_drops` for full
 UDP queues or budgets, and `detour_drops` for peer chain losses. The shutdown log
 repeats them. Private keys and PSKs are redacted.
 
-Preparation failures retain the old configuration. Reload activation stops
-existing tunnel flows and rebuilds endpoints; sessions are not migrated.
-Bind failures during activation trigger rollback to the previous configuration,
-but disconnected tunnel sessions are not restored. If rollback fails, shoes
-exits with status 1. Shutdown waits for buffered UDP tasks to release their
-sockets before rebind. No host route cleanup is necessary.
-
 GotaTun 0.10.3 corrects initiation timestamps to match wireguard-go. During a
 rapid upgrade from older Shoes with the same key, a responder retaining the
 previous handshake may reject new initiations for the remainder of 27 seconds,
 plus retry scheduling. This temporary replay-state delay clears without a
 configuration change; allow the window to expire before a continuity-sensitive
 handoff. Do not share one client key between concurrently active initiators.
+
+## Reloads
+
+A reload leaves a server running, with its socket and its peers' sessions, when
+no more than its `peers`, `rules`, `dns`, `sniff`, or other entries of the
+configuration changed:
+
+- Peers are added, removed, and changed in place. A peer with a new key or
+  `pre_shared_key` has to handshake again. A peer that stays keeps the address it
+  roamed to, unless its `endpoint` changed.
+- What a removed peer had open ends at once. So does what it had open under an
+  address that is now another peer's.
+- New rules apply to new flows. Existing TCP and UDP flows go on as they were
+  routed, for up to `global_settings.reload_grace_secs`.
+
+Any other change to the server stops it, with all that its peers have open, and
+starts a new one. So does a change of `global_settings.wireguard_socket_buffer`.
+Every reload restarts WireGuard clients.
+
+Preparation failures retain the old configuration. Bind failures during
+activation trigger rollback to the previous configuration. A server that runs on
+through a rollback takes back the peers and rules it had, though peers that the
+rejected configuration removed have to handshake again. Sessions of restarted
+endpoints are not restored. If rollback fails, shoes exits with status 1.
+Shutdown waits for buffered UDP tasks to release their sockets before rebind. No
+host route cleanup is necessary.
 
 ## AmneziaWG
 
