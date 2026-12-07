@@ -23,9 +23,9 @@ use std::process::Command;
 
 /// Where the daemon's own output goes.
 ///
-/// Inside a directory rather than straight into `/var/log`, because launchd
-/// creates the file it is pointed at as 0644 and the directory is the only
-/// place the mode can be decided in advance. `WatchLogs` filters per
+/// Inside a directory rather than straight into `/var/log`, because the files
+/// are created as 0644 and the directory is the only place the mode can be
+/// decided in advance. `WatchLogs` filters per
 /// subscriber and deliberately does not raise the global level; a log file
 /// every local user can read undoes exactly that care, and the two are the
 /// same decision.
@@ -33,6 +33,12 @@ use std::process::Command;
 const LOG_DIR: &str = "/var/log/shoesd";
 #[cfg(target_os = "macos")]
 const LOG_PATH: &str = "/var/log/shoesd/shoesd.log";
+
+/// What is left for launchd to capture: a panic, or a start that fails before
+/// there is a log. Not `LOG_PATH`, because launchd holds its file open for the
+/// life of the job and never rotates it, so the daemon writes that one itself.
+#[cfg(target_os = "macos")]
+const STDERR_PATH: &str = "/var/log/shoesd/stderr.log";
 
 /// Root reads and writes, the admin group reads, nobody else sees it.
 #[cfg(target_os = "macos")]
@@ -104,15 +110,17 @@ fn plist(socket_path: &Path, state_path: &Path, group: &str) -> String {
         <string>{state}</string>
         <string>--group</string>
         <string>{group}</string>
+        <string>--log</string>
+        <string>{LOG_PATH}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>{LOG_PATH}</string>
+    <string>{STDERR_PATH}</string>
     <key>StandardErrorPath</key>
-    <string>{LOG_PATH}</string>
+    <string>{STDERR_PATH}</string>
 </dict>
 </plist>
 "#,
@@ -190,8 +198,8 @@ pub fn install(socket_path: &Path, state_path: &Path, group: Option<&str>) -> st
     set_root_owned(&staged, BINARY_MODE)?;
     std::fs::rename(&staged, destination)?;
 
-    // Before the plist that names it: launchd creates the log file itself, at
-    // 0644, and only the directory's mode keeps it from every local user.
+    // Before the plist that names it: the files in it are created at 0644, and
+    // only the directory's mode keeps them from every local user.
     std::fs::create_dir_all(LOG_DIR)?;
     set_root_owned(Path::new(LOG_DIR), LOG_DIR_MODE)?;
 
@@ -2422,8 +2430,8 @@ mod macos_tests {
 
     /// The log must not be world-readable.
     ///
-    /// launchd creates the file it is pointed at as 0644, so the directory is
-    /// the only place the mode can be decided in advance. `WatchLogs` filters
+    /// The files are created as 0644, so the directory is the only place the
+    /// mode can be decided in advance. `WatchLogs` filters
     /// per subscriber and does not raise the global level; a log every local
     /// user can read undoes exactly that care.
     #[test]
@@ -2433,15 +2441,31 @@ mod macos_tests {
             0,
             "world has no access: {LOG_DIR_MODE:o}"
         );
-        assert!(
-            LOG_PATH.starts_with(&format!("{LOG_DIR}/")),
-            "the log has to be inside the directory whose mode is set: {LOG_PATH}"
-        );
-        assert!(rendered().contains(&format!("<string>{LOG_PATH}</string>")));
+        for path in [LOG_PATH, STDERR_PATH] {
+            assert!(
+                path.starts_with(&format!("{LOG_DIR}/")),
+                "the log has to be inside the directory whose mode is set: {path}"
+            );
+            assert!(rendered().contains(&format!("<string>{path}</string>")));
+        }
         assert!(
             !rendered().contains("<string>/var/log/shoesd.log</string>"),
             "not straight into /var/log, where only launchd decides the mode"
         );
+    }
+
+    /// The daemon writes the log itself, so that it rotates: launchd would
+    /// append its file without limit.
+    #[test]
+    fn launchd_does_not_write_the_log() {
+        let rendered = rendered();
+        assert!(
+            rendered.contains(&format!(
+                "<string>--log</string>\n        <string>{LOG_PATH}</string>"
+            )),
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches(LOG_PATH).count(), 1, "{rendered}");
     }
 
     /// Every tool is named by absolute path: a root process must not resolve a
