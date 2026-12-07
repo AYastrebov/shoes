@@ -13,13 +13,7 @@ The `kvn` branch, for the KVN app, is another such stack. They share only Amnezi
 
 ## Rebasing
 
-    git fetch upstream
-    git checkout panel
-    git rebase --no-update-refs upstream/master
-    git push --force-with-lease origin panel
-
-Drop what upstream merged meanwhile. When one of the feature branches changed, take its commits
-instead of those here. `DEPENDENCIES.md` says what to do when upstream updated gotatun.
+`fork/rebase.sh` does it, together with the `kvn` branch: see `fork/README.md`.
 
 ## Releasing
 
