@@ -8,6 +8,11 @@
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 pub(crate) mod hooks;
 
+#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
+mod rotating_file;
+#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
+pub(crate) use rotating_file::RotatingFile;
+
 #[cfg(target_os = "android")]
 mod android;
 #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
