@@ -1,4 +1,4 @@
-//! What KVN, a mobile VPN client, needs on top of upstream's library interface.
+//! What KVN, a VPN client, needs on top of upstream's library interface.
 //!
 //! This is the fork's own code; upstream has none of it. Upstream's exports in `ffi` stay as they
 //! are, and these add to them under other names, so that rebasing means keeping a few one-line

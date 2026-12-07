@@ -74,10 +74,61 @@ jobs:
           path: kvn/output/apple/Shoes.xcframework.zip
           if-no-files-found: error
 
+  desktop:
+    name: Desktop (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS ARM64, runner: macos-latest }
+          - { name: Linux x86_64, runner: ubuntu-24.04 }
+          - { name: Linux ARM64, runner: ubuntu-24.04-arm }
+          - { name: Windows x86_64, runner: windows-latest, wintun: amd64 }
+          - { name: Windows ARM64, runner: windows-11-arm, wintun: arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: protoc
+      # AWS-LC's assembler, and the driver for the test.
+      - name: Windows tools
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          if [ '${{ matrix.wintun }}' = amd64 ]; then
+            choco install nasm --no-progress -y
+            printf '%s\n' 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          else
+            [ -e '/c/Program Files/LLVM/bin/clang-cl.exe' ] || choco install llvm --no-progress -y
+            printf '%s\n' 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+          fi
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 *wintun.zip' | sha256sum -c
+          unzip -q wintun.zip
+          echo "WINTUN_DLL=$PWD/wintun/bin/${{ matrix.wintun }}/wintun.dll" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+      - run: kvn/scripts/build-desktop.sh test
+      - name: Build
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+        run: KVN_VERSION=${TAG#kvn-} kvn/scripts/build-desktop.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.runner }}
+          path: kvn/output/shoesd-*.tar.gz
+          if-no-files-found: error
+
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/kvn-')
-    needs: [ check, android, apple ]
+    needs: [ check, android, apple, desktop ]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -107,4 +158,4 @@ jobs:
           git tag "$tag"
           git push origin "$tag"
           gh release create "$tag" --verify-tag --title "$tag" --generate-notes \
-            artifacts/shoes-release.aar artifacts/Shoes.xcframework.zip
+            artifacts/shoes-release.aar artifacts/Shoes.xcframework.zip artifacts/shoesd-*.tar.gz
