@@ -76,6 +76,9 @@ pub(crate) fn create_with_hop_context(
                 "native QUIC requires an outermost first-hop connector",
             ));
         }
+        ResolvedClientProxyConfig::Sstp(_) | ResolvedClientProxyConfig::Openconnect(_) => {
+            return Err(crate::vpn::not_a_stream_protocol());
+        }
         ResolvedClientProxyConfig::SudokuMask(config) => {
             let prepared = config.prepare()?;
             Box::new(crate::sudoku_mask::handler::ClientHandler {

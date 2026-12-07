@@ -212,7 +212,10 @@ tempfile = "*"
 tokio-rustls = "*"
 
 [target.'cfg(unix)'.dependencies]
+des = "0.9"
 gotatun = { version = "*", default-features = false, features = ["device", "aws-lc-rs"] }
+md4 = "0.11"
+tokio-rustls = { version = "*", default-features = false }
 
 [target.'cfg(not(target_has_atomic = "64"))'.dependencies]
 portable-atomic = { version = "1", features = ["fallback"] }

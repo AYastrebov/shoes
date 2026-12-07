@@ -1605,6 +1605,7 @@ fn validate_client_proxy_structure(config: &ClientProxyConfig) -> std::io::Resul
         _ => None,
     };
     if let Some(inner) = inner {
+        crate::vpn::reject_inner(inner)?;
         if inner.is_direct() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1639,6 +1640,7 @@ pub(super) fn resolve_client_config(
     crate::sudoku_mask::validate_client(&client_config.protocol, &client_config.transport)?;
     client_config.validate_quic_key_exchange(true)?;
     crate::quic_client::validate(&client_config, true)?;
+    crate::vpn::validate(&client_config)?;
     let mut resolved_carrier = None;
     if let ClientProxyConfig::Wireguard(config) = &mut client_config.protocol {
         if client_config.transport != Transport::Udp
