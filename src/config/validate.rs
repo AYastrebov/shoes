@@ -251,11 +251,11 @@ pub(super) fn create_server_configs_with_memory(
     // This replaces inline specs with group name references.
     let mut inline_dns_counter = 0u32;
     let mut default_dns_groups = HashSet::new();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut wireguard_server_ids = HashSet::new();
     for config in server_configs.iter_mut() {
         let identity = match &config.protocol {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             ServerProxyConfig::Wireguard(protocol) => {
                 let id = protocol.server_id();
                 if !wireguard_server_ids.insert(id.clone()) {
@@ -484,7 +484,7 @@ pub(super) fn create_server_configs_with_memory(
         rule_cache_dir,
     };
     validate_wireguard_dns(&validated)?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     super::wireguard_devices::collect_devices(&mut validated, &mut client_groups, &mut catalog)?;
     super::fake_dns::validate(
         &mut validated,

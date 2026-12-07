@@ -15,8 +15,6 @@ use device::Device;
 
 mod device;
 
-pub use device::{ADDRESS, NAME, NETMASK};
-
 #[derive(Debug)]
 pub enum StartError {
     /// The configuration is wrong, or asks for what the daemon does not do.

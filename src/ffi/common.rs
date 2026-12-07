@@ -14,7 +14,7 @@ use crate::config::{Config, convert_cert_paths, load_config_str};
 use crate::dns::build_dns_registry_for_runtime;
 use crate::logging::{FILE_LOG_FLUSH_TIMEOUT, FileLogWriter, LogWriter};
 use crate::tcp::tcp_server::start_servers;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::tun::run_tun_from_config;
 
 /// Global log file handle for file-based logging.
@@ -45,14 +45,14 @@ pub struct TunServiceHandle {
 
 struct ServiceRunGuard {
     running: Arc<AtomicBool>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     protector: Arc<dyn crate::tun::SocketProtector>,
 }
 
 impl Drop for ServiceRunGuard {
     fn drop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         crate::tun::clear_global_socket_protector_if_current(&self.protector);
     }
 }
@@ -65,7 +65,7 @@ pub fn spawn_service(
 ) -> JoinHandle<std::io::Result<()>> {
     let guard = ServiceRunGuard {
         running,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         protector: crate::tun::get_global_socket_protector(),
     };
     runtime.spawn(async move {
@@ -177,7 +177,7 @@ pub fn stop_service() -> bool {
             .runtime
             .shutdown_timeout(std::time::Duration::from_secs(5));
         handle.running.store(false, Ordering::SeqCst);
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         crate::tun::clear_global_socket_protector();
         info!("TUN runtime dropped");
     }
@@ -250,7 +250,7 @@ pub async fn start_from_config(
     validated.validate_ffi_support()?;
     crate::dns::check_interception(&validated.configs, &validated.dns_groups).await?;
     let mut certificates = crate::certificates::Registry::prepare(&mut validated, None).await?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let wireguard = crate::wireguard::Prepared::new(&mut validated).await?;
     let crate::config::ValidatedConfigs {
         configs: validated_configs,
@@ -323,9 +323,9 @@ pub async fn start_from_config(
         running = prepared_ntp.start(dns_registry.forbidden_ranges().to_vec().into()) => running,
     };
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut wireguard_running = crate::wireguard::Running::default();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Err(error) = wireguard
         .start(&mut dns_registry, &mut wireguard_running)
         .await
@@ -348,7 +348,7 @@ pub async fn start_from_config(
             Err(error) => {
                 ntp.stop().await;
                 join_handles.stop().await;
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 wireguard_running.stop().await;
                 if let Err(error) = dns_registry.shutdown_checkpoint().await {
                     log::warn!("Final Fake DNS checkpoint failed: {error}");
@@ -360,12 +360,12 @@ pub async fn start_from_config(
 
     certificates.start().await;
     // Run TUN server (blocks until shutdown). close_fd_on_drop = false because mobile owns the FD
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let result = {
         let resolver = dns_registry.get_for_server(tun_config.dns.as_ref());
         run_tun_from_config(tun_config, shutdown_rx, false, resolver).await
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let result = Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "TUN is not supported on this platform",
@@ -375,7 +375,7 @@ pub async fn start_from_config(
     ntp.stop().await;
     join_handles.stop().await;
     certificates.shutdown().await;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     wireguard_running.stop().await;
 
     drop(dns_snapshots);

@@ -1,9 +1,10 @@
+use crate::kvn::os::{
+    fd::{AsRawFd, RawFd},
+    libc,
+    unix::net::UnixStream,
+};
 use std::{
     io::{self, Read, Write},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::net::UnixStream,
-    },
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
