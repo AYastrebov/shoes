@@ -1,0 +1,131 @@
+# Builds shoes for shoes-panel: see panel/README.md. The build is upstream's, in build.yml.
+name: Panel
+
+on:
+  push:
+    branches: [ panel ]
+    tags: [ 'panel-*' ]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CROSS_VERSION: 0.2.5
+  SHOES_BUILD_REVISION: ${{ github.sha }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the tag
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          [[ $GITHUB_REF_NAME =~ ^panel-$version-[0-9]+$ ]] || {
+            echo "::error::The tag has to be panel-$version-N"
+            exit 1
+          }
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: 'cargo test --locked --lib -- wireguard control:: clash_api'
+      - run: cargo test --locked --test process_contract -- clash_api
+
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ x86_64-unknown-linux-musl, aarch64-unknown-linux-musl ]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - name: Install cross
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "v$CROSS_VERSION" --repo cross-rs/cross \
+            --pattern cross-x86_64-unknown-linux-gnu.tar.gz --output "$RUNNER_TEMP/cross.tar.gz"
+          echo "642375d1bcf3bd88272c32ba90e999f3d983050adf45e66bd2d3887e8e838bad  $RUNNER_TEMP/cross.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/cross.tar.gz" -C "$HOME/.cargo/bin" cross
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cross build --release --locked --target "$TARGET" --bin shoes
+      - name: Package
+        run: |
+          file "target/$TARGET/release/shoes" | grep -E 'static.*linked'
+          mkdir -p package artifacts smoke
+          cp "target/$TARGET/release/shoes" LICENSE THIRD_PARTY_NOTICES.md package/
+          cp -R licenses package/
+          tar -czf "artifacts/shoes-$TARGET.tar.gz" -C package shoes LICENSE THIRD_PARTY_NOTICES.md licenses
+          python3 scripts/check-release-notices.py "artifacts/shoes-$TARGET.tar.gz"
+          tar -xzf "artifacts/shoes-$TARGET.tar.gz" -C smoke
+      - name: Try it
+        timeout-minutes: 5
+        run: |
+          image="$(python3 -c 'import sys, tomllib; print(tomllib.load(open("Cross.toml", "rb"))["target"][sys.argv[1]]["image"])' "$TARGET")"
+          run=(docker run --rm --volume "$PWD:/work:ro" --workdir /work
+            "$image" /qemu-runner "${TARGET%%-*}" ./smoke/shoes)
+          python3 scripts/smoke-release.py "${run[@]}"
+          "${run[@]}" check examples/amneziawg_server.yaml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: shoes-${{ matrix.target }}
+          path: artifacts/shoes-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: github.ref_type == 'tag'
+    needs: [ test, build ]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      # Not the latest release: those are KVN's.
+      - name: Publish
+        run: |
+          cd artifacts
+          sha256sum shoes-*.tar.gz > SHA256SUMS
+          {
+            echo 'Upstream shoes with AmneziaWG and shoesScopeTotals, for shoes-panel. For its deploy/shoes-pins.env:'
+            echo '```'
+            echo "SHOES_VERSION=$GITHUB_REF_NAME"
+            for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+              echo "SHOES_SHA256_${target//-/_}=$(sha256sum "shoes-$target.tar.gz" | cut -d' ' -f1)"
+            done
+            echo '```'
+          } > ../notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest=false \
+            --title "$GITHUB_REF_NAME" --notes-file ../notes.md shoes-*.tar.gz SHA256SUMS
