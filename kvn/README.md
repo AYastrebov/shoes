@@ -30,6 +30,8 @@ in the place described:
 | --- | --- | --- |
 | `src/lib.rs` | `mod kvn;` | with the modules |
 | `src/ffi/mod.rs` | `pub(crate)` on `mod common` | `src/kvn/session.rs` starts and stops upstream's service |
+| `src/ffi/common.rs` | `kvn::RotatingFile::open()` | `setup_log_file`; without it the log file grows without limit |
+| `src/logging/file.rs` | `impl Write` instead of `File` | `FileLogWriter::from_file`, which takes that file |
 | `src/tun/mod.rs` | `hooks::tun_ready()` | when the TUN server is up; without it every start times out |
 | `src/tun/tcp_stack_direct.rs` | `hooks::uploaded()`, `hooks::downloaded()` | where a packet is read from and written to the TUN device |
 | `src/wireguard/mod.rs` | `hooks::network_changes()` | the loop of an endpoint that has no `peer_client_chain` |
@@ -93,6 +95,7 @@ adds to upstream's, which remains as it is:
 - A session that ends by itself is reported.
 - A session has an ID, so that a late stop cannot stop the next one.
 - The app can read the traffic, set the log level and report a network change.
+- The log file is rotated: at 4 MiB it becomes `<path>.1`.
 
 Configurations are upstream's, so those for the `mobile` branch need these changes:
 

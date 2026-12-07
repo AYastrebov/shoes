@@ -1,6 +1,6 @@
 use crate::atomic::AtomicU64;
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -56,7 +56,7 @@ impl FileLogWriter {
         Self::from_file(OpenOptions::new().create(true).append(true).open(path)?)
     }
 
-    pub(crate) fn from_file(file: File) -> io::Result<Self> {
+    pub(crate) fn from_file(file: impl Write + Send + 'static) -> io::Result<Self> {
         Self::with_writer(file)
     }
 
