@@ -8,7 +8,7 @@ use std::fmt;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use super::wireguard::invalid;
 
 /// A number or an inclusive `lo-hi` range, as written in a `.conf` file.
@@ -141,12 +141,12 @@ impl AmneziaSettings {
     /// normalises it to plain WireGuard. An invalid block is not plain, so validation still
     /// reports it.
     pub fn is_plain(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.to_gotatun()
                 .is_ok_and(|config| config.is_plain_wireguard())
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             *self == Self::default()
         }
@@ -163,7 +163,7 @@ impl AmneziaSettings {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl AmneziaSettings {
     /// Build the fork's configuration through its UAPI parser and validator.
     pub fn to_gotatun(&self) -> std::io::Result<gotatun::amnezia::AmneziaConfig> {
@@ -312,7 +312,7 @@ pub struct PhobosSettings {
     pub media_clock: Option<u16>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl PhobosSettings {
     /// Build the fork's configuration through its parser.
     pub fn to_gotatun(&self) -> std::io::Result<gotatun::phobos::PhobosConfig> {

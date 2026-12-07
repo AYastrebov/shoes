@@ -7,7 +7,6 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
-    os::fd::{AsRawFd, OwnedFd, RawFd},
     panic::{self, AssertUnwindSafe},
     sync::{
         Arc, Mutex,
@@ -37,6 +36,10 @@ use super::TunServerConfig;
 use super::packet::PacketBuffer;
 use super::tcp_conn::{TcpConnection, TcpConnectionControl, TcpSocketState};
 use super::wake::{Wake, WakeReceiver};
+use crate::kvn::os::{
+    fd::{AsRawFd, OwnedFd, RawFd},
+    libc,
+};
 
 pub const PACKET_QUEUE_CAPACITY: usize = 64;
 const UDP_INGRESS_QUEUE_CAPACITY: usize = 128;
@@ -146,8 +149,8 @@ impl TcpStackDirect {
         offload: bool,
         admission: Option<Arc<tokio::sync::Semaphore>>,
     ) -> io::Result<Self> {
-        let fd = tun_fd.as_raw_fd();
-        set_nonblocking(fd)?;
+        #[cfg(unix)]
+        set_nonblocking(tun_fd.as_raw_fd())?;
         let (wake, wake_rx) = Wake::new()?;
         Self::start(tun_fd, config, wake, wake_rx, offload, admission)
     }
@@ -964,6 +967,7 @@ fn should_filter_packet(packet: &[u8]) -> bool {
 }
 
 /// Set a file descriptor to non-blocking mode (call once at startup).
+#[cfg(unix)]
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {

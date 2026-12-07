@@ -7,6 +7,7 @@
 
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 pub(crate) mod hooks;
+pub(crate) mod os;
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
 mod rotating_file;
@@ -15,11 +16,14 @@ pub(crate) use rotating_file::RotatingFile;
 
 #[cfg(target_os = "android")]
 mod android;
-#[cfg(all(feature = "ffi", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "ffi",
+    any(target_os = "linux", target_os = "macos", windows)
+))]
 pub mod desktop;
 #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
 mod ios;
-#[cfg(all(unix, any(target_os = "android", target_os = "ios", feature = "ffi")))]
+#[cfg(any(target_os = "android", target_os = "ios", feature = "ffi"))]
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 mod session;
 

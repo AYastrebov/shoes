@@ -8,17 +8,17 @@
 //! below and the two `Sstp` / `Openconnect` config variants.
 
 pub(crate) mod config;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod openconnect;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod session;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod sstp;
 #[cfg(all(test, unix))]
 mod testing;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod tls;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod tunnel;
 
 use std::{io, sync::Arc};
@@ -46,8 +46,10 @@ pub(crate) fn validate(config: &ClientConfig) -> io::Result<()> {
         }
         _ => return Ok(()),
     };
-    if cfg!(not(unix)) {
-        return Err(invalid(format!("{label} requires a Unix platform")));
+    if cfg!(not(any(unix, windows))) {
+        return Err(invalid(format!(
+            "{label} is not available on this platform"
+        )));
     }
     if config.transport != Transport::Tcp {
         return Err(invalid(format!("{label} requires transport: tcp")));
@@ -55,9 +57,9 @@ pub(crate) fn validate(config: &ClientConfig) -> io::Result<()> {
     if config.address.is_unspecified() || config.address.address().hostname() == Some("") {
         return Err(invalid(format!("{label} requires a server address")));
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     tls::Tls::new(label, &config.address, tls)?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let _ = tls;
     Ok(())
 }
@@ -79,7 +81,7 @@ pub(crate) fn not_a_stream_protocol() -> io::Error {
 }
 
 /// Returns a connector if the client is a VPN.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn connector(
     config: &ResolvedClientConfig,
     resolver: &Arc<dyn Resolver>,
@@ -88,7 +90,7 @@ pub(crate) fn connector(
         .map(|connector| Box::new(connector) as Box<dyn ProxyConnector>))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn connector(
     _: &ResolvedClientConfig,
     _: &Arc<dyn Resolver>,

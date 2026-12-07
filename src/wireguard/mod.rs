@@ -608,7 +608,7 @@ impl PreparedEndpoint {
                 },
                 io::IpSource::new(stack.output.take().unwrap(), tx_gate, config.mtu),
             );
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let builder = match &config.amnezia {
             Some(amnezia) => builder.with_amnezia(amnezia.to_gotatun()?),
             None => builder,

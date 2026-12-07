@@ -212,11 +212,15 @@ shoes-test-support = { path = "tests/support" }
 tempfile = "*"
 tokio-rustls = "*"
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(any(unix, windows))'.dependencies]
 des = "0.9"
 gotatun = { version = "*", default-features = false, features = ["device", "aws-lc-rs", "amnezia", "phobos"] }
 md4 = "0.11"
 tokio-rustls = { version = "*", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Threading"] }
+wintun-bindings = { version = "0.7", features = ["verify_binary_signature"] }
 
 [target.'cfg(not(target_has_atomic = "64"))'.dependencies]
 portable-atomic = { version = "1", features = ["fallback"] }
