@@ -32,7 +32,7 @@ case ${1:-} in
         ;;
     test)
         cargo test --locked -p shoesd
-        session=$(cargo test --locked -p shoesd --test session --no-run 2>&1 |
+        session=$(cargo test --locked -p shoesd --test session --no-run --color never 2>&1 |
             sed -n 's/^ *Executable tests.session\.rs (\(.*\))$/\1/p' | tr '\\' /)
         [ -x "$session" ] || fail "where is the test? $session"
         if [ "$system" = windows ]; then
