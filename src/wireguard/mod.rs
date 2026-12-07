@@ -786,6 +786,9 @@ impl PreparedEndpoint {
                 config.mtu,
             );
         }
+        let mut network = outer_chain
+            .is_none()
+            .then(crate::kvn::hooks::network_changes);
         // Only the direct path needs a watcher; a detour reconnects through `on_connect`.
         let watch_targets = (phobos.is_some() && outer_chain.is_none()).then(|| {
             watch::Sender::new(
@@ -860,7 +863,7 @@ impl PreparedEndpoint {
                     &mut tasks, &mut stack, selector, resolver, limits,
                 ));
             }
-            if let Some(handle) = phobos_handle
+            if let Some(handle) = phobos_handle.clone()
                 && let Some(targets) = &watch_targets
             {
                 tasks.spawn(address_watch::run(
@@ -881,6 +884,12 @@ impl PreparedEndpoint {
                     _ = device.wait() => break true,
                     _ = &mut stack.done => break true,
                     _ = tasks.join_next(), if !tasks.is_empty() => break true,
+                    // The socket is bound to no address, so plain WireGuard roams by itself.
+                    _ = async { network.as_mut().unwrap().changed().await }, if network.is_some() => {
+                        if let Some(handle) = &phobos_handle {
+                            handle.address_changed();
+                        }
+                    }
                     ports = PhobosPorts::needed(phobos_ports.as_ref()) => {
                         let name = current.lock().name.clone();
                         let local = match ports.sockets.open() {

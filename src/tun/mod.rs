@@ -247,6 +247,7 @@ async fn run_tun_server_inner(
     }
 
     info!("TUN server started successfully");
+    crate::kvn::hooks::tun_ready();
     if let Some(ready) = ready.take() {
         let _ = ready.send(Ok(()));
     }

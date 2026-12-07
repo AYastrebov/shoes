@@ -1,0 +1,20 @@
+//! What KVN, a mobile VPN client, needs on top of upstream's library interface.
+//!
+//! This is the fork's own code; upstream has none of it. Upstream's exports in `ffi` stay as they
+//! are, and these add to them under other names, so that rebasing means keeping a few one-line
+//! calls to [`hooks`] rather than merging two versions of the same functions. `kvn/README.md`
+//! lists those calls.
+
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+pub(crate) mod hooks;
+
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
+mod ios;
+#[cfg(all(unix, any(target_os = "android", target_os = "ios", feature = "ffi")))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
+mod session;
+
+#[cfg(all(test, unix))]
+mod config_tests;
