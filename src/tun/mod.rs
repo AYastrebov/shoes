@@ -170,6 +170,7 @@ async fn run_tun_server_inner(
 
     // Creates the direct TCP stack in a dedicated thread.
     let mut stack_config = config.clone();
+    stack_config.rules = Some(proxy_selector.clone());
     if config.raw_fd.is_none() && cfg!(any(target_os = "macos", target_os = "ios")) {
         stack_config.packet_information = true;
     }

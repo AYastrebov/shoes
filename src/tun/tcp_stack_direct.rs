@@ -611,6 +611,15 @@ fn run_direct_stack_thread(
         for (pkt, flow) in stack_packets {
             let known = flow.and_then(|(src, dst, _)| active_connections.get(&(src, dst)).copied());
             let incoming = match (flow, known) {
+                // Without a socket, smoltcp answers with a reset.
+                (Some((_, dst, true)), None)
+                    if config
+                        .rules
+                        .as_ref()
+                        .is_some_and(|rules| rules.refuses(dst)) =>
+                {
+                    None
+                }
                 (Some((src, dst, true)), None) => {
                     if limits
                         .tcp_connection_limit()

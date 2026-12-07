@@ -90,6 +90,8 @@ pub struct TunServerConfig {
     /// - **Linux/Android**: Not used
     #[allow(dead_code)] // Used on iOS
     pub packet_information: bool,
+    /// KVN: the rules, for what they refuse.
+    pub(crate) rules: Option<std::sync::Arc<crate::client_proxy_selector::ClientProxySelector>>,
 }
 
 impl Default for TunServerConfig {
@@ -120,6 +122,7 @@ impl Default for TunServerConfig {
             raw_fd: None,
             close_fd_on_drop: true,
             packet_information: false,
+            rules: None,
         }
     }
 }
