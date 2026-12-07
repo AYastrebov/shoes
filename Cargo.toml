@@ -15,7 +15,7 @@ keywords = ["proxy", "proxy-server", "shadowsocks", "v2ray", "vmess"]
 categories = ["command-line-utilities", "network-programming"]
 
 [workspace]
-members = ["tests/support"]
+members = ["tests/support", "kvn/shoesd"]
 resolver = "3"
 
 [patch.crates-io]

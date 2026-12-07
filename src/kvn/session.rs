@@ -136,9 +136,10 @@ fn spawn(
     alive: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let _lifecycle = common::SERVICE_LIFECYCLE.lock();
-    crate::thread_util::set_num_threads(2);
+    let threads = threads();
+    crate::thread_util::set_num_threads(threads);
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(threads)
         .enable_all()
         .build()?;
     crate::tun::set_global_socket_protector(protector);
@@ -169,6 +170,14 @@ fn spawn(
         task,
     });
     Ok(())
+}
+
+/// As many as upstream's own FFI has, on a phone.
+fn threads() -> usize {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
+        return 2;
+    }
+    std::thread::available_parallelism().map_or(2, |threads| threads.get().max(2))
 }
 
 fn report(
@@ -224,7 +233,7 @@ pub(super) fn stop(id: i64) -> bool {
 }
 
 /// The configuration with the descriptor of its TUN device set.
-fn with_device_fd(config: &str, fd: i32) -> io::Result<String> {
+pub(super) fn with_device_fd(config: &str, fd: i32) -> io::Result<String> {
     let invalid = |error| io::Error::new(io::ErrorKind::InvalidInput, error);
     let mut value: serde_yaml::Value =
         serde_yaml::from_str(config).map_err(|error| invalid(error.to_string()))?;
