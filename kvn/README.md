@@ -118,6 +118,9 @@ protocol in `kvn/shoesd/proto`. It creates the TUN device, and sets and restores
 DNS servers. `src/kvn/desktop.rs` is all that it uses of shoes, and refuses a configuration that has
 a listener or writes to files.
 
+Its log, `/var/log/shoesd/shoesd.log` on macOS and `shoesd.log` in the service's log folder on
+Windows, is rotated in the same way. On Linux it goes to the journal.
+
 Configurations are upstream's, so those for the `mobile` branch need these changes:
 
 | | `mobile` | here |
