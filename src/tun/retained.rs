@@ -1,7 +1,7 @@
+use crate::kvn::os::fd::OwnedFd;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
 

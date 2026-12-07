@@ -65,10 +65,11 @@ pub use platform::{
 
 pub use tun_server::TunServerConfig;
 
+use crate::kvn::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use crate::kvn::os::libc;
 use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
 
 use log::{debug, info, warn};
