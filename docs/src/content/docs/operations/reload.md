@@ -60,7 +60,9 @@ Existing TCP connections begin draining when their old listeners retire, for up
 to `global_settings.reload_grace_secs`. That deadline still applies after rollback.
 Automatic reloads can keep unchanged direct outbound [WireGuard](/protocols/wireguard/)
 devices and their flows running, including through rollback. Use SIGHUP to
-restart all WireGuard devices, for example after a peer loses session state.
+restart all WireGuard clients, for example after a peer loses session state.
+Any reload keeps a WireGuard server running when only its peers, rules, DNS, or
+sniffing changed: see [WireGuard reloads](/protocols/wireguard/#reloads).
 TUN, QUIC, and other WireGuard devices restart on reload. Rollback cannot
 restore sessions that have already closed.
 

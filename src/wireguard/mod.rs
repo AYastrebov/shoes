@@ -3,6 +3,9 @@ mod detour;
 mod io;
 #[cfg(test)]
 mod obfuscation_tests;
+mod reload;
+#[cfg(test)]
+mod reload_tests;
 mod tcp_outcomes;
 /// Junk, handshake and padded packets vary in size, so a detour accepts any UDP payload.
 const OBFUSCATED_MAX_DATAGRAM: usize = 65535;
@@ -31,7 +34,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
@@ -40,7 +43,6 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     address::{NetLocation, ResolvedLocation},
     async_stream::{AsyncMessageStream, AsyncStream},
-    client_proxy_selector::ClientProxySelector,
     config::{
         ResolvedClientProxyConfig, ValidatedConfigs,
         wireguard::{WireguardDeviceConfig, WireguardPeer},
@@ -49,6 +51,7 @@ use crate::{
     ip_stack::driver::{PacketStack, StackHandle},
     resolver::{NativeResolver, Resolver, resolve_addresses},
     tcp::socket_connector::SocketConnector,
+    tun::inbound_routes::{InboundRoute, InboundRoutes},
 };
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
@@ -390,13 +393,36 @@ impl Prepared {
         })
     }
 
+    /// Starts every endpoint, or hands it what changed if `running` has it already.
     pub async fn start(&self, dns: &mut DnsRegistry, running: &mut Running) -> stdio::Result<()> {
+        running.retire_servers(self).await;
+        let mut kept = Vec::new();
         for endpoint in &self.endpoints {
+            if running.server(endpoint).is_some() {
+                kept.push(endpoint);
+                continue;
+            }
             if running.reuse_retained(&endpoint.connector).await {
                 continue;
             }
             let runtime = endpoint.start(dns).await?;
-            running.endpoints.push(runtime);
+            if endpoint.config.inbound.is_some() {
+                running.servers.push(runtime);
+            } else {
+                running.endpoints.push(runtime);
+            }
+        }
+        // The rules of these can lead to endpoints that have just started.
+        for endpoint in kept {
+            let index = running.server(endpoint).unwrap();
+            if !running.servers[index].adopt(endpoint, dns).await? {
+                log::warn!(
+                    "WireGuard endpoint {} could not be changed while running; restarting it",
+                    endpoint.config.id
+                );
+                running.servers.swap_remove(index).stop().await;
+                running.servers.push(endpoint.start(dns).await?);
+            }
         }
         Ok(())
     }
@@ -436,6 +462,16 @@ impl WireguardDevice {
         match self {
             Self::Plain(device) => device.peers().await,
             Self::Phobos(device) => device.peers().await,
+        }
+    }
+
+    async fn change_peers(
+        &self,
+        changes: &reload::PeerChanges,
+    ) -> Result<(), gotatun::device::Error> {
+        match self {
+            Self::Plain(device) => changes.apply(device).await,
+            Self::Phobos(device) => changes.apply(device).await,
         }
     }
 
@@ -488,6 +524,11 @@ impl PhobosPorts {
 
 struct EndpointRuntime {
     connector: Arc<Mutex<Arc<Connector>>>,
+    config: WireguardDeviceConfig,
+    socket_buffer: usize,
+    /// The bound address, unless a chain carries the endpoint.
+    local: Option<SocketAddr>,
+    changes: mpsc::Sender<reload::Change>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -530,6 +571,12 @@ impl EndpointRuntime {
     }
 }
 
+impl EndpointRuntime {
+    async fn stop(mut self) {
+        self.cancel.cancel();
+        let _ = (&mut self.task).await;
+    }
+}
 impl Drop for EndpointRuntime {
     fn drop(&mut self) {
         self.cancel.cancel();
@@ -542,17 +589,19 @@ pub(crate) struct Running {
     endpoints: Vec<EndpointRuntime>,
     // Only this prefix survives a failed activation attempt.
     retained_len: usize,
+    /// Endpoints with an inbound, which change in place. `endpoints` has the others.
+    servers: Vec<EndpointRuntime>,
 }
 
 impl Running {
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.endpoints.len()
+        self.endpoints.len() + self.servers.len()
     }
 
     pub async fn retain_for_reload(&mut self, previous: &Prepared, next: &Prepared) {
         if previous.forbidden != next.forbidden {
-            self.stop().await;
+            self.stop_clients().await;
             return;
         }
         self.retained_len = 0;
@@ -587,12 +636,21 @@ impl Running {
     }
 
     pub(crate) fn cancel(&self) {
-        for endpoint in &self.endpoints {
+        for endpoint in self.endpoints.iter().chain(&self.servers) {
             endpoint.cancel.cancel();
         }
     }
 
     pub async fn stop(&mut self) {
+        self.cancel();
+        self.stop_clients().await;
+        while let Some(server) = self.servers.last_mut() {
+            let _ = (&mut server.task).await;
+            self.servers.pop();
+        }
+    }
+
+    pub async fn stop_clients(&mut self) {
         self.retained_len = 0;
         self.stop_unretained().await;
     }
@@ -607,6 +665,28 @@ impl Running {
             let _ = (&mut endpoint.task).await;
             self.endpoints.pop();
         }
+    }
+
+    /// Stops the servers that `next` cannot go on with.
+    pub async fn retire_servers(&mut self, next: &Prepared) {
+        let (kept, retired): (Vec<_>, Vec<_>) = self.servers.drain(..).partition(|running| {
+            next.endpoints
+                .iter()
+                .any(|endpoint| running.can_become(endpoint))
+        });
+        self.servers = kept;
+        for server in &retired {
+            server.cancel.cancel();
+        }
+        for server in retired {
+            server.stop().await;
+        }
+    }
+
+    fn server(&self, endpoint: &PreparedEndpoint) -> Option<usize> {
+        self.servers
+            .iter()
+            .position(|running| running.config.id == endpoint.config.id)
     }
 }
 
@@ -703,22 +783,34 @@ impl PreparedEndpoint {
         Ok(Some(Arc::new(chain)))
     }
 
+    /// How an inbound endpoint routes what its peers send.
+    fn inbound_route(&self, dns: &mut DnsRegistry) -> stdio::Result<Option<InboundRoute>> {
+        let Some(inbound) = &self.config.inbound else {
+            return Ok(None);
+        };
+        let resolver = dns.get_for_server(inbound.dns.as_ref());
+        let rules = inbound.rules.clone().into_vec();
+        let selector = Arc::new(
+            crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector(
+                rules,
+                resolver.clone(),
+            )?
+            .with_sniff(inbound.sniff),
+        );
+        let peers = self
+            .peers
+            .iter()
+            .flat_map(|peer| {
+                let key = peer.config.public_key.to_bytes();
+                peer.config.allowed_ips.iter().map(move |ip| (*ip, key))
+            })
+            .collect();
+        Ok(Some(InboundRoute::new(selector, resolver, Some(peers))))
+    }
+
     async fn start(&self, dns: &mut DnsRegistry) -> stdio::Result<EndpointRuntime> {
         let config = &self.config;
-        let inbound = if let Some(inbound) = &config.inbound {
-            let resolver = dns.get_for_server(inbound.dns.as_ref());
-            let rules = inbound.rules.clone().into_vec();
-            let selector = Arc::new(
-                crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector(
-                    rules,
-                    resolver.clone(),
-                )?
-                .with_sniff(inbound.sniff),
-            );
-            Some((selector, resolver))
-        } else {
-            None
-        };
+        let inbound = self.inbound_route(dns)?;
         let limits = config.limits();
         let mut stack = PacketStack::new(
             self.connector.addresses.clone(),
@@ -745,7 +837,7 @@ impl PreparedEndpoint {
                 }
             }) as detour::ConnectHook
         });
-        let (udp, released, peers, mut refresh, tx_gate) = if let Some(chain) = &outer_chain {
+        let (udp, released, peers, local, tx_gate) = if let Some(chain) = &outer_chain {
             let peers = self.peers_for_socket(None)?;
             let (sender, receiver, released) = detour::start(
                 config.id.clone(),
@@ -776,9 +868,9 @@ impl PreparedEndpoint {
             )?;
             let peers = self.peers_for_socket(Some(local))?;
             log::info!("WireGuard endpoint {} listening on {local}", config.id);
-            let refresh = StalePeerRefresh::new(self, local);
-            (udp, released, peers, refresh, Some(gate))
+            (udp, released, peers, Some(local), Some(gate))
         };
+        let mut refresh = local.and_then(|local| StalePeerRefresh::new(self, local));
         if config.mtu_clamped {
             log::warn!(
                 "WireGuard endpoint {} MTU clamped to {} because obfuscation overhead is large",
@@ -852,13 +944,15 @@ impl PreparedEndpoint {
         let bind_interface = config.bind_interface.clone();
         let cancel = CancellationToken::new();
         let shutdown = cancel.clone();
+        let (changes, mut pending_changes) = mpsc::channel::<reload::Change>(1);
         let task = tokio::spawn(crate::network_tasks::inherit(async move {
             let mut tasks = JoinSet::new();
             let mut inbound_udp_count = None;
-            if let Some((selector, resolver)) = inbound {
-                inbound_udp_count = Some(spawn_inbound(
-                    &mut tasks, &mut stack, selector, resolver, limits,
-                ));
+            let mut routes = None;
+            if let Some(route) = inbound {
+                let (sender, receiver) = InboundRoutes::replaceable(route);
+                inbound_udp_count = Some(spawn_inbound(&mut tasks, &mut stack, receiver, limits));
+                routes = Some(sender);
             }
             if let Some(handle) = phobos_handle
                 && let Some(targets) = &watch_targets
@@ -881,6 +975,20 @@ impl PreparedEndpoint {
                     _ = device.wait() => break true,
                     _ = &mut stack.done => break true,
                     _ = tasks.join_next(), if !tasks.is_empty() => break true,
+                    Some(change) = pending_changes.recv() => {
+                        let name = current.lock().name.clone();
+                        // Dropping a change unanswered has the endpoint restarted.
+                        if let Err(error) = device.change_peers(&change.peers).await {
+                            log::warn!("WireGuard endpoint {name} peers could not be changed: {error}");
+                            continue;
+                        }
+                        if let Some(routes) = &routes {
+                            routes.send_replace(Arc::new(change.route));
+                        }
+                        refresh = StalePeerRefresh::replace(refresh, change.refresh);
+                        log::info!("WireGuard endpoint {name} keeps running: {}", change.peers);
+                        let _ = change.done.send(());
+                    }
                     ports = PhobosPorts::needed(phobos_ports.as_ref()) => {
                         let name = current.lock().name.clone();
                         let local = match ports.sockets.open() {
@@ -967,6 +1075,10 @@ impl PreparedEndpoint {
         }));
         Ok(EndpointRuntime {
             connector,
+            config: config.clone(),
+            socket_buffer: self.global_limits.wireguard_socket_buffer,
+            local,
+            changes,
             cancel,
             task,
         })
@@ -1044,6 +1156,19 @@ impl StalePeerRefresh {
             interval: endpoint.report_interval,
             session_lifetime: session_lifetime(&endpoint.config),
         })
+    }
+
+    /// Takes over for a running endpoint's refresh, with what that learned about the same peers.
+    fn replace(previous: Option<Self>, next: Option<Self>) -> Option<Self> {
+        let mut next = next?;
+        for peer in &mut next.peers {
+            peer.last_handshake_at = previous
+                .iter()
+                .flat_map(|previous| &previous.peers)
+                .find(|previous| previous.public_key == peer.public_key)
+                .and_then(|previous| previous.last_handshake_at);
+        }
+        Some(next)
     }
 
     /// Computes how long a peer can go without a new handshake before hostname refresh runs.
@@ -1260,8 +1385,7 @@ impl StalePeerRefresh {
 fn spawn_inbound(
     tasks: &mut JoinSet<()>,
     stack: &mut PacketStack,
-    selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    routes: InboundRoutes,
     limits: crate::config::tun::TunResourceLimits,
 ) -> Arc<crate::resources::Budget> {
     let udp = stack.udp.take().unwrap();
@@ -1271,13 +1395,8 @@ fn spawn_inbound(
         stack.handle.wake.clone(),
     )
     .split();
-    let manager = crate::tun::udp_manager::TunUdpManager::new(
-        reader,
-        writer,
-        selector.clone(),
-        resolver.clone(),
-        limits,
-    );
+    let manager =
+        crate::tun::udp_manager::TunUdpManager::with_routes(reader, writer, routes.clone(), limits);
     let udp_count = manager.destination_counter();
     crate::network_tasks::spawn_in(tasks, async move {
         if let Err(error) = manager.run().await {
@@ -1295,8 +1414,7 @@ fn spawn_inbound(
                 },
                 _ = flows.join_next(), if !flows.is_empty() => continue,
             };
-            let selector = selector.clone();
-            let resolver = resolver.clone();
+            let (route, lease) = routes.admit(connection.source.ip());
             crate::network_tasks::spawn_in(&mut flows, async move {
                 log::debug!(
                     "WireGuard TCP {} -> {}",
@@ -1305,14 +1423,18 @@ fn spawn_inbound(
                 );
                 let target =
                     NetLocation::from_ip_addr(connection.target.ip(), connection.target.port());
-                let _ = crate::tun::handle_tcp_connection(
-                    connection.connection,
-                    target,
-                    selector,
-                    resolver,
-                    Some(connection.source),
-                )
-                .await;
+                let (selector, resolver) = (route.selector.clone(), route.resolver.clone());
+                drop(route);
+                tokio::select! {
+                    _ = crate::tun::handle_tcp_connection(
+                        connection.connection,
+                        target,
+                        selector,
+                        resolver,
+                        Some(connection.source),
+                    ) => {}
+                    _ = lease.ended() => {}
+                }
             });
         }
     });

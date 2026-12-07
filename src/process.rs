@@ -482,14 +482,30 @@ impl RunningServers {
         self.wireguard.stop().await;
     }
 
+    /// Stops everything but the unchanged WireGuard clients, and the servers `next` goes on with.
     async fn stop_for_reload(&mut self, previous: &PreparedServers, next: &PreparedServers) {
         self.stop_workers().await;
         #[cfg(unix)]
-        self.wireguard
-            .retain_for_reload(&previous.wireguard, &next.wireguard)
-            .await;
+        {
+            self.wireguard
+                .retain_for_reload(&previous.wireguard, &next.wireguard)
+                .await;
+            self.wireguard.retire_servers(&next.wireguard).await;
+        }
         #[cfg(not(unix))]
         let _ = (previous, next);
+    }
+
+    /// Stops everything but the WireGuard servers that `next` goes on with.
+    async fn stop_for_signal(&mut self, next: &PreparedServers) {
+        self.stop_workers().await;
+        #[cfg(unix)]
+        {
+            self.wireguard.stop_clients().await;
+            self.wireguard.retire_servers(&next.wireguard).await;
+        }
+        #[cfg(not(unix))]
+        let _ = next;
     }
 
     async fn stop_workers(&mut self) {
@@ -592,13 +608,18 @@ impl RunningServers {
         // Initial synchronization must not consume the listener rebind budget.
         let mut deadline = None;
         loop {
-            let error = match self.start(prepared).await {
+            // Boxed to keep the reload loop's future small enough for a test thread's stack.
+            let error = match Box::pin(self.start(prepared)).await {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
             self.stop_workers().await;
             #[cfg(unix)]
-            self.wireguard.stop_unretained().await;
+            {
+                self.wireguard.stop_unretained().await;
+                // Servers left running serve the next attempt, or what is restored.
+                self.wireguard.retire_servers(&prepared.wireguard).await;
+            }
             if error.kind() != io::ErrorKind::AddrInUse {
                 return Err(error);
             }
@@ -1177,9 +1198,10 @@ async fn run_inner(
             continue;
         }
         let retirement = async {
-            // SIGHUP is also the operator's way to force a fresh handshake after peer loss.
             match cause {
-                ReloadCause::Signal | ReloadCause::Recovery => running.stop().await,
+                ReloadCause::Recovery => running.stop().await,
+                // SIGHUP is also the operator's way to force a fresh handshake after peer loss.
+                ReloadCause::Signal => running.stop_for_signal(&candidate).await,
                 ReloadCause::Files | ReloadCause::Rules => {
                     running.stop_for_reload(&prepared, &candidate).await;
                 }
