@@ -304,23 +304,43 @@ counter is read independently, so totals can differ briefly during a sample.
 Use the logical outcomes to measure request failures. Adding packet, attempt
 or stack events to those outcomes would double-count some requests.
 
-Preparation failures retain the old configuration. On automatic reloads, direct
-outbound clients retain their sockets, sessions and active tunnel flows when
-device settings, resolved peer addresses, global limits and bootstrap DNS
-guards match. Inbound and detoured devices restart with the new policy.
-Changed and removed devices close their flows. Underlay resets and explicit
-SIGHUP reloads restart all devices, including clients with stale sessions.
-Bind failures during activation trigger rollback to the previous configuration,
-but disconnected tunnel sessions are not restored. If rollback fails, shoes
-exits with status 1. Shutdown waits for buffered UDP tasks to release their
-sockets before rebind. No host route cleanup is necessary.
-
 GotaTun 0.10.3 corrects initiation timestamps to match wireguard-go. During a
 rapid upgrade from older Shoes with the same key, a responder retaining the
 previous handshake may reject new initiations for the remainder of 27 seconds,
 plus retry scheduling. This temporary replay-state delay clears without a
 configuration change; allow the window to expire before a continuity-sensitive
 handoff. Do not share one client key between concurrently active initiators.
+
+## Reloads
+
+A reload leaves a server running, with its socket and its peers' sessions, when
+no more than its `peers`, `rules`, `dns`, `sniff`, or other entries of the
+configuration changed:
+
+- Peers are added, removed, and changed in place. A peer with a new key or
+  `pre_shared_key` has to handshake again. A peer that stays keeps the address it
+  roamed to, unless its `endpoint` changed.
+- What a removed peer had open ends at once. So does what it had open under an
+  address that is now another peer's.
+- New rules apply to new flows. Existing TCP and UDP flows go on as they were
+  routed, for up to `global_settings.reload_grace_secs`.
+
+Any other change to the server stops it, with all that its peers have open, and
+starts a new one. So does a change of `global_settings.wireguard_socket_buffer`.
+
+On automatic reloads, direct outbound clients retain their sockets, sessions and
+active tunnel flows when device settings, resolved peer addresses, global limits
+and bootstrap DNS guards match. Detoured devices restart with the new policy.
+Changed and removed devices close their flows. Explicit SIGHUP reloads restart all
+clients, including those with stale sessions. Underlay resets restart all devices.
+
+Preparation failures retain the old configuration. Bind failures during
+activation trigger rollback to the previous configuration. A server that runs on
+through a rollback takes back the peers and rules it had, though peers that the
+rejected configuration removed have to handshake again. Sessions of restarted
+endpoints are not restored. If rollback fails, shoes exits with status 1.
+Shutdown waits for buffered UDP tasks to release their sockets before rebind. No
+host route cleanup is necessary.
 
 ## AmneziaWG
 
