@@ -15,6 +15,8 @@ pub(crate) use rotating_file::RotatingFile;
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(all(feature = "ffi", any(target_os = "linux", target_os = "macos")))]
+pub mod desktop;
 #[cfg(any(target_os = "ios", all(test, unix, feature = "ffi")))]
 mod ios;
 #[cfg(all(unix, any(target_os = "android", target_os = "ios", feature = "ffi")))]
