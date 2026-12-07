@@ -41,8 +41,8 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: 'cargo test --locked --lib -- wireguard control:: clash_api'
-      - run: cargo test --locked --test process_contract -- clash_api
+      - run: 'cargo test --locked --lib -- wireguard control:: clash_api process:: tun::'
+      - run: cargo test --locked --test process_contract -- clash_api wireguard
 
   build:
     name: Build ${{ matrix.target }}
@@ -119,7 +119,7 @@ jobs:
           cd artifacts
           sha256sum shoes-*.tar.gz > SHA256SUMS
           {
-            echo 'Upstream shoes with AmneziaWG and shoesScopeTotals, for shoes-panel. For its deploy/shoes-pins.env:'
+            echo 'Upstream shoes with AmneziaWG, WireGuard servers that survive reloads, shoesScopeTotals and shoesPeerTotals, for shoes-panel. For its deploy/shoes-pins.env:'
             echo '```'
             echo "SHOES_VERSION=$GITHUB_REF_NAME"
             for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
