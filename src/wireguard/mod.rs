@@ -45,6 +45,7 @@ use crate::{
         ResolvedClientProxyConfig, ValidatedConfigs,
         wireguard::{WireguardDeviceConfig, WireguardPeer},
     },
+    control::flows::FlowContext,
     dns::DnsRegistry,
     ip_stack::driver::{PacketStack, StackHandle},
     resolver::{NativeResolver, Resolver, resolve_addresses},
@@ -53,6 +54,8 @@ use crate::{
 };
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+// How often the controller learns of handshakes.
+const HANDSHAKE_INTERVAL: Duration = Duration::from_secs(5);
 const ENDPOINT_DNS_TIMEOUT: Duration = Duration::from_secs(10);
 // WireGuard's REJECT_AFTER_TIME: sessions older than this cannot carry data. AmneziaWG can
 // raise it per device.
@@ -590,6 +593,14 @@ impl PreparedEndpoint {
         Ok(Some(InboundRoute::new(selector, resolver, Some(peers))))
     }
 
+    /// Where the controller accounts for the flows of an inbound endpoint.
+    fn flows(&self) -> Option<Arc<FlowContext>> {
+        let rules = &self.config.inbound.as_ref()?.rules;
+        rules
+            .iter()
+            .find_map(|rule| rule.criteria.description.as_ref()?.context.clone())
+    }
+
     async fn start(&self, dns: &mut DnsRegistry) -> stdio::Result<EndpointRuntime> {
         let config = &self.config;
         let inbound = self.inbound_route(dns)?;
@@ -714,6 +725,7 @@ impl PreparedEndpoint {
         let bind_interface = config.bind_interface.clone();
         let cancel = CancellationToken::new();
         let shutdown = cancel.clone();
+        let mut flows = self.flows();
         let (changes, mut pending_changes) = mpsc::channel::<reload::Change>(1);
         let task = tokio::spawn(crate::network_tasks::inherit(async move {
             let mut tasks = JoinSet::new();
@@ -736,6 +748,8 @@ impl PreparedEndpoint {
                     move || handle.address_changed(),
                 ));
             }
+            let mut handshakes = tokio::time::interval(HANDSHAKE_INTERVAL);
+            handshakes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut report = tokio::time::interval(report_interval);
             report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let failed = loop {
@@ -755,8 +769,12 @@ impl PreparedEndpoint {
                             routes.send_replace(Arc::new(change.route));
                         }
                         refresh = StalePeerRefresh::replace(refresh, change.refresh);
+                        flows = change.flows;
                         log::info!("WireGuard endpoint {name} keeps running: {}", change.peers);
                         let _ = change.done.send(());
+                    }
+                    _ = handshakes.tick(), if flows.is_some() => {
+                        record_handshakes(flows.as_deref().unwrap(), &device.peers().await);
                     }
                     _ = report.tick() => {
                         log::info!(
@@ -816,6 +834,18 @@ impl PreparedEndpoint {
             task,
         })
     }
+}
+
+fn record_handshakes(flows: &FlowContext, peers: &[PeerStats]) {
+    let now = chrono::Utc::now();
+    flows.registry.handshakes(
+        &flows.inbound,
+        peers.iter().filter_map(|peer| {
+            let age = chrono::TimeDelta::from_std(peer.stats.last_handshake?).ok()?;
+            let key = STANDARD.encode(peer.peer.public_key.as_bytes());
+            Some((key.into(), now - age))
+        }),
+    );
 }
 
 /// How old a session of this device can get and still carry data.

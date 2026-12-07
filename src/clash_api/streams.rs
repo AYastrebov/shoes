@@ -416,6 +416,7 @@ mod tests {
                     inbound: "test".into(),
                     scope: "root".into(),
                     protocol: "Socks5".into(),
+                    peers: None,
                 };
                 let notes = context.registry.start_notes();
                 if let Some(notes) = &notes {
@@ -689,6 +690,7 @@ mod tests {
             inbound: "test".into(),
             scope: "root".into(),
             protocol: "Socks5".into(),
+            peers: None,
         }
         .register(
             "tcp",

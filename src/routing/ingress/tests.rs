@@ -462,6 +462,7 @@ async fn classified_udp_reaches_flow_metadata_and_notes() {
                         inbound: "test".into(),
                         scope: "root".into(),
                         protocol: "Socks5".into(),
+                        peers: None,
                     })),
                 })));
             let condition = if enabled {

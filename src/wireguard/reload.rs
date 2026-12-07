@@ -1,6 +1,6 @@
 //! Changing an endpoint while it runs, so that a reload leaves its peers' sessions alone.
 
-use std::{collections::HashMap, fmt, io as stdio, net::SocketAddr};
+use std::{collections::HashMap, fmt, io as stdio, net::SocketAddr, sync::Arc};
 
 use gotatun::{
     device::{Device, DeviceTransports, Error, Peer},
@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 use super::{EndpointRuntime, PreparedEndpoint, StalePeerRefresh};
 use crate::{
     config::wireguard::{WireguardDeviceConfig, WireguardPeer},
+    control::flows::FlowContext,
     dns::DnsRegistry,
     tun::inbound_routes::InboundRoute,
 };
@@ -21,6 +22,7 @@ pub(super) struct Change {
     pub peers: PeerChanges,
     pub route: InboundRoute,
     pub refresh: Option<StalePeerRefresh>,
+    pub flows: Option<Arc<FlowContext>>,
     pub done: oneshot::Sender<()>,
 }
 
@@ -50,6 +52,7 @@ impl EndpointRuntime {
             peers: PeerChanges::between(&self.config.peers, next, local)?,
             route,
             refresh: StalePeerRefresh::new(next, local),
+            flows: next.flows(),
             done,
         };
         if self.changes.send(change).await.is_err() || finished.await.is_err() {

@@ -459,6 +459,7 @@ async fn cancelled_flow_drops_a_blocked_initial_response() {
                 inbound: "test".into(),
                 scope: "root".into(),
                 protocol: "Socks5".into(),
+                peers: None,
             })),
         })));
     let selector = Arc::new(ClientProxySelector::new(vec![ConnectRule::new(

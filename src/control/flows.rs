@@ -8,6 +8,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use super::connection_notes::{ConnectionNotes, MAX_FLOWS, Note};
+use super::peers::{PeerKey, PeerStates, PeerTable, PeerTotals};
 use crate::address::{NetLocation, ResolvedLocation};
 
 /// Inbound scopes whose closed-flow totals are retained, shared across reloads.
@@ -41,6 +42,8 @@ pub struct FlowContext {
     pub inbound: String,
     pub scope: String,
     pub protocol: String,
+    /// The WireGuard peers that the flows can be of.
+    pub peers: Option<Arc<PeerTable>>,
 }
 
 #[derive(Debug, Default)]
@@ -84,6 +87,7 @@ pub struct FlowEntry {
     pub start: String,
     pub metadata: FlowMetadata,
     pub scope: String,
+    pub peer: Option<PeerKey>,
     pub chains: Vec<String>,
     pub rule_payload: String,
     pub counters: FlowCounters,
@@ -127,6 +131,7 @@ pub struct ConnectionsSnapshot {
     pub memory: u64,
     pub connections: Vec<ConnectionSnapshot>,
     pub shoes_scope_totals: Vec<ScopeTotals>,
+    pub shoes_peer_totals: Vec<PeerTotals>,
 }
 
 #[derive(Debug, Default)]
@@ -138,6 +143,8 @@ struct RegistryState {
     // Inbound, then scope: a close looks its scope up without allocating.
     closed_scopes: BTreeMap<String, BTreeMap<String, (u64, u64)>>,
     closed_scope_count: usize,
+    // With the bytes of closed flows.
+    peers: PeerStates,
 }
 
 impl RegistryState {
@@ -186,6 +193,11 @@ impl FlowContext {
     ) -> FlowGuard {
         let destination: &NetLocation = target.location();
         let hostname = destination.address().hostname();
+        let peer = self
+            .peers
+            .as_ref()
+            .zip(info.source)
+            .and_then(|(peers, source)| peers.find(source.ip()));
         let entry = Arc::new(FlowEntry {
             id: crate::uuid_util::generate_uuid(),
             generation: self.generation,
@@ -228,6 +240,7 @@ impl FlowContext {
                 ..Default::default()
             },
             scope: self.scope.clone(),
+            peer,
             chains: if chains.is_empty() {
                 vec!["DIRECT".into()]
             } else {
@@ -287,7 +300,7 @@ impl FlowRegistry {
     }
 
     pub fn snapshot(&self, memory: u64) -> ConnectionsSnapshot {
-        let (sequence, entries, mut upload_total, mut download_total, mut scopes) = {
+        let (sequence, entries, mut upload_total, mut download_total, mut scopes, mut peers) = {
             let mut state = self.state.lock();
             state.snapshot_sequence += 1;
             (
@@ -311,6 +324,7 @@ impl FlowRegistry {
                             .map(move |(scope, totals)| ((inbound.clone(), scope.clone()), *totals))
                     })
                     .collect::<BTreeMap<_, _>>(),
+                state.peers.clone(),
             )
         };
         // Open flows read from the same sample as the totals, so the scopes sum to them.
@@ -321,6 +335,9 @@ impl FlowRegistry {
                     .or_default();
                 totals.0 += upload;
                 totals.1 += download;
+            }
+            if let Some(peer) = &entry.peer {
+                peers.add(&entry.metadata.inbound_name, peer, *upload, *download);
             }
         }
         let connections = entries
@@ -358,6 +375,19 @@ impl FlowRegistry {
                     download,
                 })
                 .collect(),
+            shoes_peer_totals: peers.into_totals(),
+        }
+    }
+
+    /// Records when peers of an inbound last completed a handshake.
+    pub fn handshakes(
+        &self,
+        inbound: &str,
+        peers: impl IntoIterator<Item = (PeerKey, chrono::DateTime<chrono::Utc>)>,
+    ) {
+        let mut state = self.state.lock();
+        for (peer, at) in peers {
+            state.peers.handshake(inbound, &peer, at);
         }
     }
 }
@@ -369,12 +399,11 @@ impl Drop for FlowGuard {
             let (upload, download) = self.entry.counters.totals();
             state.closed_upload += upload;
             state.closed_download += download;
-            state.close_scope(
-                &self.entry.metadata.inbound_name,
-                &self.entry.scope,
-                upload,
-                download,
-            );
+            let inbound = &self.entry.metadata.inbound_name;
+            state.close_scope(inbound, &self.entry.scope, upload, download);
+            if let Some(peer) = &self.entry.peer {
+                state.peers.add(inbound, peer, upload, download);
+            }
         }
     }
 }
@@ -387,6 +416,7 @@ pub(crate) fn test_guard() -> FlowGuard {
         inbound: "test".into(),
         scope: "root".into(),
         protocol: "Socks5".into(),
+        peers: None,
     }
     .register(
         "tcp",
@@ -414,6 +444,7 @@ mod tests {
                 inbound: "test".into(),
                 scope: "root".into(),
                 protocol: "Socks5".into(),
+                peers: None,
             };
             let notes = registry.start_notes();
             let weak = notes.as_ref().map(Arc::downgrade);
@@ -465,6 +496,7 @@ mod tests {
             inbound: "test".into(),
             scope: "root".into(),
             protocol: "fixture".into(),
+            peers: None,
         };
         std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -500,6 +532,7 @@ mod tests {
             inbound: "local".into(),
             scope: "default".into(),
             protocol: "Socks5".into(),
+            peers: None,
         };
         for protocol in [
             None,
@@ -534,6 +567,7 @@ mod tests {
             inbound: "local".into(),
             scope: "tls/default".into(),
             protocol: "Socks5".into(),
+            peers: None,
         };
         let guard = context.register(
             "tcp",
@@ -581,6 +615,7 @@ mod tests {
             inbound: "new".into(),
             scope: "root".into(),
             protocol: "Socks5".into(),
+            peers: None,
         };
         let new = context.register(
             "udp",
@@ -606,6 +641,7 @@ mod tests {
             inbound: inbound.into(),
             scope: scope.into(),
             protocol: "Vless".into(),
+            peers: None,
         }
         .register(
             "tcp",

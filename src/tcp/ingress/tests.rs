@@ -77,6 +77,7 @@ fn notes_fixture(
             inbound: "test".into(),
             scope: "root".into(),
             protocol: "fixture".into(),
+            peers: None,
         })),
     })));
     let mut rules = Vec::new();

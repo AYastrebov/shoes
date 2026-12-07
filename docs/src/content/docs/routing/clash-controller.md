@@ -230,6 +230,15 @@ omitted. Closed-connection totals are retained for at most 16,384 scopes; beyond
 that, connections of further scopes are reported only while open, and
 `uploadTotal`/`downloadTotal` remain complete.
 
+`shoesPeerTotals` has the same for each peer of a WireGuard server: its `inbound`
+and `publicKey`, with the cumulative `upload` and `download` bytes of its open and
+closed connections, as they are after WireGuard's own overhead. `lastHandshake` is
+the time of its last handshake, at most five seconds late. An active peer handshakes
+about every two minutes. Connections are attributed by their source address in the
+tunnel. Totals continue across reloads, also for removed peers, and are not
+persisted. Peers with neither traffic nor a handshake are omitted, and at most
+16,384 peers are reported.
+
 Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
 `clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and
 WebSocket. It defaults to false; changing it requires a restart.
