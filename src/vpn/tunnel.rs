@@ -42,8 +42,9 @@ const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(60);
 const COOLDOWN: Duration = Duration::from_secs(3);
 
 /// Caps a connection's speed at this much per round trip. The stack's default of 128 KiB held
-/// one to 2.7 MB/s on a 29 ms path to the server. Each connection has four such buffers.
-const TCP_BUFFER_SIZE: usize = 1024 * 1024;
+/// one to 2.7 MB/s on a 29 ms path to the server. Each connection has four such buffers, which is
+/// too much for the 50 MB that iOS gives a VPN extension.
+const TCP_BUFFER_SIZE: usize = if cfg!(target_os = "ios") { 256 } else { 1024 } * 1024;
 
 /// Keeps the source, which resource-exhaustion checks look through.
 #[derive(Clone, Debug)]
@@ -141,12 +142,14 @@ impl Tunnel {
         let guard = ended.clone().drop_guard();
         let state = State::new(ended.clone(), self.stop.clone());
         let (vpn, location) = (self.vpn.clone(), self.location.clone());
+        let mut network = crate::kvn::hooks::network_changes();
         crate::network_tasks::spawn(async move {
             let _guard = guard;
             let label = vpn.label();
             let opened = tokio::select! {
                 biased;
                 _ = state.stop.cancelled() => return,
+                _ = network.changed() => return,
                 opened = tokio::time::timeout(NEGOTIATION_TIMEOUT, vpn.establish(&*dialer)) => {
                     opened.unwrap_or_else(|_| Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -193,7 +196,12 @@ impl Tunnel {
                 v4,
                 v6,
             })));
-            match session.run(ports, &state).await {
+            let ended = tokio::select! {
+                ended = session.run(ports, &state) => ended,
+                // The TCP connection cannot follow, but it would take a timeout to find out.
+                _ = network.changed() => Err(io::Error::other("the network changed")),
+            };
+            match ended {
                 Err(error) if !state.stopping() => {
                     warn!("{label}: session with {location} ended: {error}")
                 }

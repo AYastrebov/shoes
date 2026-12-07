@@ -129,6 +129,7 @@ pub(crate) mod ip_stack;
 #[cfg(unix)]
 pub(crate) mod wireguard;
 
+mod kvn;
 mod vpn;
 
 /// FFI bindings for mobile platforms.
