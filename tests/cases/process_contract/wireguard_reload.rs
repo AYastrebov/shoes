@@ -1,8 +1,10 @@
-use crate::{Process, roundtrip, wireguard_support};
+use crate::clash_api::{SECRET, api};
+use crate::{Process, reserve_address, roundtrip, wireguard_support};
 use serde_json::{Value, json};
 use shoes_test_support::socks5::{Socks5UdpAssociation, SocksDestination};
 use shoes_test_support::wireguard::{EchoTargets, connect};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 /// Flows of one client, which a restart of its listener would interrupt for seconds.
@@ -133,6 +135,87 @@ async fn wireguard_sessions_survive_reloads_and_rollbacks() {
         server.signal(libc::SIGTERM);
         assert!(server.exit().await.success());
         std::net::UdpSocket::bind(("0.0.0.0", port)).unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn wireguard_peers_are_accounted_for_across_reloads() {
+    const BYTES: usize = 300_000;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let mut ports = shoes_test_support::port_helper::PortHelper::new();
+        let (_, entry) = ports.get_localhost_listener_port();
+        let (controller_socket, controller) = reserve_address();
+        let mut listener = wireguard_support::server(port);
+        listener["name"] = json!("wg");
+        let mut config = json!([
+            {"clash_api_address": controller.to_string(), "secret": SECRET},
+            listener,
+        ]);
+        let path = directory.path().join("server.yaml");
+        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        drop((socket, controller_socket));
+        let mut server = Process::start(&path, &["--no-reload"]);
+        server.wait_for("Servers ready").await;
+        let client = json!([
+            wireguard_support::client(port),
+            wireguard_support::socks(entry)
+        ]);
+        let client_path = directory.path().join("client.yaml");
+        std::fs::write(&client_path, serde_yaml::to_string(&client).unwrap()).unwrap();
+        let mut client = Process::start(&client_path, &["--no-reload"]);
+        client.wait_for("Servers ready").await;
+
+        let echo = EchoTargets::new(false).await.unwrap();
+        let started = chrono::Utc::now();
+        // A listener that goes on, then one that is started again.
+        for (round, mtu) in [(1, None), (2, None), (3, Some(1300))] {
+            let mut stream = connect(entry, echo.tcp()).await.unwrap();
+            let (mut read, mut write) = stream.split();
+            let (data, mut reply) = (vec![7; BYTES], vec![0; BYTES]);
+            let (sent, received) =
+                tokio::join!(write.write_all(&data), read.read_exact(&mut reply));
+            sent.unwrap();
+            received.unwrap();
+            let check = async |open: usize| {
+                let snapshot = api(controller, "GET", "/connections", Value::Null).await.1;
+                if snapshot["connections"].as_array().unwrap().len() != open {
+                    return false;
+                }
+                let totals = snapshot["shoesPeerTotals"].as_array().unwrap();
+                let [peer] = totals.as_slice() else {
+                    panic!("{totals:?}")
+                };
+                assert_eq!(peer["inbound"], "wg");
+                assert_eq!(peer["publicKey"], wireguard_support::public(42));
+                assert_eq!(peer["upload"], BYTES * round);
+                assert_eq!(peer["download"], BYTES * round);
+                let Some(handshake) = peer["lastHandshake"].as_str() else {
+                    return false;
+                };
+                let handshake: chrono::DateTime<chrono::Utc> = handshake.parse().unwrap();
+                assert!((handshake - started).num_seconds().abs() < 50, "{peer}");
+                true
+            };
+            while !check(1).await {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            drop(stream);
+            while !check(0).await {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            if let Some(mtu) = mtu {
+                config[1]["protocol"]["mtu"] = json!(mtu);
+            }
+            std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+            server.signal(libc::SIGHUP);
+            server.wait_for("Servers ready").await;
+            assert!(check(0).await);
+        }
     })
     .await
     .unwrap();

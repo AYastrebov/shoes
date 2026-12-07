@@ -826,6 +826,7 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
                         inbound: "test".into(),
                         scope: "root".into(),
                         protocol: "AnyTLS".into(),
+                        peers: None,
                     })),
                 },
             )));
