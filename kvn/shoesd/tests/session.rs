@@ -9,10 +9,14 @@ use std::{
     time::Duration,
 };
 
-use shoes::kvn::desktop::{self, Session};
+use shoes::{
+    kvn::desktop::{self, Session},
+    logging,
+};
 
 /// An address in the network of the TUN device.
 const THROUGH_TUN: &str = "10.0.0.1";
+const DEVICE: &str = "10.0.0.2";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Echoes TCP and UDP on a port of this host, which it returns.
@@ -40,9 +44,17 @@ fn echo() -> u16 {
     port
 }
 
+/// Whether the host would use the device, without which nothing else can work.
+fn check_route() {
+    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect((THROUGH_TUN, 80)).unwrap();
+    assert_eq!(socket.local_addr().unwrap().ip().to_string(), DEVICE);
+}
+
 fn exchange_tcp() {
     let data: Vec<u8> = (0..4_000_000_u32).map(|n| (n % 251) as u8).collect();
-    let mut stream = TcpStream::connect((THROUGH_TUN, 80)).unwrap();
+    let mut stream = TcpStream::connect((THROUGH_TUN, 80))
+        .unwrap_or_else(|error| panic!("{error}, with {:?} bytes", desktop::traffic()));
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut writer = stream.try_clone().unwrap();
     let sent = data.clone();
@@ -75,6 +87,11 @@ fn exchange_udp() {
 #[test]
 #[ignore = "needs to be root or an administrator"]
 fn carries_traffic() {
+    let debug = logging::Directive {
+        name: None,
+        level: log::LevelFilter::Debug,
+    };
+    logging::init_multi_logger(vec![Box::new(logging::StderrWriter)], vec![debug]).unwrap();
     let config = format!(
         "
 - device_fd: 0
@@ -97,7 +114,7 @@ fn carries_traffic() {
         })
         .unwrap();
         assert!(!session.interface().is_empty());
-        thread::sleep(Duration::from_secs(2));
+        check_route();
         exchange_tcp();
         exchange_udp();
         let (sent, received) = desktop::traffic();
