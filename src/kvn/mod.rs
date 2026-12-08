@@ -5,6 +5,8 @@
 //! calls to [`hooks`] rather than merging two versions of the same functions. `kvn/README.md`
 //! lists those calls.
 
+mod chain;
+pub(crate) use chain::{ChainVerifier, verify_server_cert};
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 pub(crate) mod hooks;
 pub(crate) mod os;
