@@ -49,6 +49,13 @@ async fn proxies() {
     let vless =
         r#"{type: vless, user_id: "b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4", udp_enabled: true}"#;
     check("vless", vless, "").await;
+    for id in ["01890a5d-ac96-774b-bcce-b302099a8057", "TMG_74317ba5f91"] {
+        let vless = format!("{{type: vless, user_id: {id}}}");
+        check(id, &vless, "").await;
+        let tls =
+            format!("{{type: tls, sni_hostname: example.com, vision: true, protocol: {vless}}}");
+        check(id, &tls, "").await;
+    }
     let tls = format!(
         "{{type: tls, sni_hostname: example.com, verify: true, vision: true, protocol: {vless}}}"
     );

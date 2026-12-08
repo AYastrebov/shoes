@@ -4,9 +4,9 @@ use tokio::io::AsyncWriteExt;
 use crate::address::{Address, NetLocation, ResolvedLocation};
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
+use crate::kvn::parse_user_id as parse_uuid;
 use crate::tcp::tcp_handler::{TcpClientHandler, TcpClientSetupResult};
 use crate::util::{allocate_vec, write_all};
-use crate::uuid_util::parse_uuid;
 
 use super::encryption::ClientEncryption;
 use super::vision_stream::{VisionStream, VisionWriteErrorPolicy};
