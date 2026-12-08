@@ -1756,7 +1756,7 @@ fn validate_client_proxy_config(
             h2mux,
             ..
         } => {
-            parse_uuid(user_id)?;
+            crate::kvn::parse_user_id(user_id)?;
             if encryption.is_disabled() {
                 if *vision {
                     return Err(std::io::Error::new(
