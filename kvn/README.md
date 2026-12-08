@@ -34,6 +34,7 @@ in the place described:
 | `src/client_proxy_selector.rs` | `mod kvn` | with the imports; `src/kvn/refusal.rs` reads its private fields |
 | `src/tun/tun_server.rs`, `src/tun/mod.rs` | `rules` | in `TunServerConfig`, and set where the TCP stack gets its copy of that |
 | `src/tun/tcp_stack_direct.rs` | `rules.refuses()` | where a SYN gets a socket; without it an app sees a blocked connection open and then close, and does not try another address |
+| `src/config/validate.rs`, `src/tcp/tcp_client_handler_factory.rs`, `src/vless/vless_client_handler.rs` | `kvn::parse_user_id` | instead of `parse_uuid`, for a VLESS client; without it only version 4 UUIDs connect |
 | `src/wireguard/mod.rs` | `hooks::network_changes()` | the loop of an endpoint that has no `peer_client_chain` |
 
 TUN, WireGuard and the VPNs run on Windows too, which upstream does not have:
