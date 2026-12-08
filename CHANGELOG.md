@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The controller's `DELETE /inbounds/NAME/connections` ends everything that a listener has accepted: tunnels such as AnyTLS's too, in which clients could open further connections, and those draining after a reload. See [API behavior](https://shoes-rs.github.io/routing/clash-controller/#api-behavior).
 - The controller's `/connections` reports `shoesPeerTotals`: the traffic and the last handshake of each peer of a WireGuard server. See [connections](https://shoes-rs.github.io/routing/clash-controller/).
 - Reloads keep a WireGuard server running, with its peers' sessions, when only its peers, rules, DNS or sniffing changed. Peers are added, removed and changed in place, and existing flows drain within `reload_grace_secs`. Reloads used to restart every WireGuard server, which cut off its peers until they handshook again. See [WireGuard reloads](https://shoes-rs.github.io/protocols/wireguard/#reloads).
 - Updated AWS-LC to fix undefined behavior in AES key setup and improve key cleanup. On builds using jemalloc, [version 5.4](https://github.com/tikv/jemallocator/releases/tag/0.8.0) now adjusts thread caches automatically and ignores seven retired cache settings.

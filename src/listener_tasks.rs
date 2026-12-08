@@ -7,6 +7,8 @@ use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
+use crate::control::flows::FlowContext;
+
 tokio::task_local! {
     static QUIC_RETIREMENTS: QuicRetirements;
 }
@@ -94,31 +96,41 @@ impl Drop for QuicListener {
 }
 
 /// Accepted connections may drain after reload, but cannot outlive its deadline.
+/// The controller can end those of one inbound earlier.
 pub(crate) struct ListenerTasks {
     tasks: JoinSet<()>,
     grace: Duration,
+    inbound: Option<Arc<FlowContext>>,
 }
 
 impl ListenerTasks {
-    pub fn immediate() -> Self {
-        Self::with_grace(Duration::ZERO)
+    pub fn immediate(inbound: Option<Arc<FlowContext>>) -> Self {
+        Self::with_grace(inbound, Duration::ZERO)
     }
 
-    pub fn new() -> Self {
-        Self::with_grace(Duration::from_secs(
-            crate::resources::limits().reload_grace_secs,
-        ))
+    pub fn new(inbound: Option<Arc<FlowContext>>) -> Self {
+        let grace = Duration::from_secs(crate::resources::limits().reload_grace_secs);
+        Self::with_grace(inbound, grace)
     }
 
-    fn with_grace(grace: Duration) -> Self {
+    fn with_grace(inbound: Option<Arc<FlowContext>>, grace: Duration) -> Self {
         Self {
             tasks: JoinSet::new(),
             grace,
+            inbound,
         }
     }
 
     pub fn spawn(&mut self, future: impl Future<Output = ()> + Send + 'static) {
-        crate::network_tasks::spawn_in(&mut self.tasks, future);
+        let Some(inbound) = &self.inbound else {
+            crate::network_tasks::spawn_in(&mut self.tasks, future);
+            return;
+        };
+        let closed = inbound.accept();
+        crate::network_tasks::spawn_in(&mut self.tasks, async move {
+            // Dropping a connection's future ends the streams of its tunnel, too.
+            closed.run_until_cancelled(future).await;
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -229,7 +241,7 @@ mod tests {
     async fn reload_preserves_active_work_then_cancels_stalled_connections() {
         let marker = Arc::new(());
         let owned = marker.clone();
-        let mut tasks = ListenerTasks::with_grace(Duration::from_secs(300));
+        let mut tasks = ListenerTasks::with_grace(None, Duration::from_secs(300));
         let (tx, rx) = oneshot::channel();
         tasks.spawn(async move {
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -252,10 +264,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_an_inbound_ends_its_connections_of_every_generation() {
+        let registry = Arc::new(crate::control::flows::FlowRegistry::default());
+        let listener = |generation, inbound: &str| {
+            let inbound = FlowContext {
+                registry: registry.clone(),
+                generation,
+                inbound: inbound.into(),
+                scope: "root".into(),
+                protocol: "Socks5".into(),
+                peers: None,
+            };
+            ListenerTasks::with_grace(Some(Arc::new(inbound)), Duration::from_secs(300))
+        };
+        let connection = |tasks: &mut ListenerTasks| {
+            let (open, closed) = oneshot::channel::<()>();
+            tasks.spawn(async move {
+                let _open = open;
+                std::future::pending::<()>().await;
+            });
+            closed
+        };
+        let mut retired = listener(1, "first");
+        let mut current = listener(2, "first");
+        let mut other = listener(2, "second");
+        let mut draining = connection(&mut retired);
+        let mut active = connection(&mut current);
+        let mut unrelated = connection(&mut other);
+        drop(retired);
+        tokio::task::yield_now().await;
+        let is_open = |connection: &mut oneshot::Receiver<()>| {
+            connection.try_recv() == Err(oneshot::error::TryRecvError::Empty)
+        };
+        assert!(is_open(&mut draining) && is_open(&mut active));
+
+        registry.cancel_inbound("first");
+        draining.await.unwrap_err();
+        active.await.unwrap_err();
+        current.join_next().await;
+        let mut accepted_later = connection(&mut current);
+        tokio::task::yield_now().await;
+        assert!(is_open(&mut accepted_later) && is_open(&mut unrelated));
+
+        registry.cancel_inbound("first");
+        accepted_later.await.unwrap_err();
+        registry.cancel_inbound("missing");
+        assert!(is_open(&mut unrelated));
+    }
+
+    #[tokio::test]
     async fn zero_grace_cancels_immediately() {
         let marker = Arc::new(());
         let owned = marker.clone();
-        let mut tasks = ListenerTasks::with_grace(Duration::ZERO);
+        let mut tasks = ListenerTasks::with_grace(None, Duration::ZERO);
         tasks.spawn(async move {
             let _owned = owned;
             std::future::pending::<()>().await;
