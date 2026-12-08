@@ -8,6 +8,7 @@ use tokio::task::JoinHandle;
 use crate::config::{
     BindLocation, ResolvedServerConfig, ResolvedServerProxyConfig, ServerQuicConfig,
 };
+use crate::control::flows::FlowContext;
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
 use crate::rustls_config_util::try_create_server_config_with_source;
@@ -22,6 +23,7 @@ async fn start_quic_server(
     resolver: Arc<dyn Resolver>,
     server_handler: Arc<dyn TcpServerHandler>,
     num_endpoints: usize,
+    inbound: Option<Arc<FlowContext>>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
@@ -34,8 +36,9 @@ async fn start_quic_server(
     )? {
         let resolver = resolver.clone();
         let server_handler = server_handler.clone();
+        let inbound = inbound.clone();
         let join_handle = crate::network_tasks::spawn(async move {
-            let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
+            let mut tasks = crate::listener_tasks::ListenerTasks::immediate(inbound);
             loop {
                 let conn = tokio::select! {
                     conn = endpoint.accept() => conn,
@@ -146,6 +149,7 @@ pub async fn start_quic_servers(
     let rules = rules.into_vec();
     // A direct entry must always exist
     assert!(!rules.is_empty());
+    let inbound = FlowContext::of(&rules);
 
     let bind_addresses = match bind_location {
         BindLocation::Unspecified {} => {
@@ -260,8 +264,9 @@ pub async fn start_quic_servers(
             }
             for endpoint in endpoints {
                 let service = service.clone();
+                let inbound = inbound.clone();
                 handles.push(crate::network_tasks::spawn(async move {
-                    let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
+                    let mut tasks = crate::listener_tasks::ListenerTasks::immediate(inbound);
                     loop {
                         let incoming = tokio::select! {
                             incoming = endpoint.accept() => incoming,
@@ -309,6 +314,7 @@ pub async fn start_quic_servers(
                     resolver,
                     num_endpoints,
                     udp_enabled,
+                    inbound.clone(),
                 )
                 .await;
                 collect_started_listeners(&mut handles, result).await?;
@@ -334,6 +340,7 @@ pub async fn start_quic_servers(
                     resolver,
                     num_endpoints,
                     zero_rtt_handshake,
+                    inbound.clone(),
                 )
                 .await;
                 collect_started_listeners(&mut handles, result).await?;
@@ -370,6 +377,7 @@ pub async fn start_quic_servers(
                     resolver,
                     tcp_handler,
                     num_endpoints,
+                    inbound.clone(),
                 )
                 .await;
 

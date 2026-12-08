@@ -19,7 +19,7 @@ description: "shoes热重载配置。"
 
 如果权限设置保持不变，Shoes 可以重新绑定丢失的套接字。在发布控制器配置代次和启动证书工作线程前的检查中，如果发现套接字丢失或被替换，激活将失败。Shoes 会在报告就绪前将移除的套接字移入私有临时目录。如果移动或激活失败，回滚会恢复此前已移动的路径。
 
-如果普通重载激活失败，shoes 会停止候选服务并恢复之前的配置，包括控制状态、资源限制、DNS 所有权和证书工作人员。成功的回滚使进程保持运行；如果回滚也失败，shoes 将以状态 1 退出，而不是服务部分生成。当旧监听器退出时，现有的 TCP 连接开始耗尽，最多可达 `global_settings.reload_grace_secs`。回滚后该截止日期仍然适用。
+如果普通重载激活失败，shoes 会停止候选服务并恢复之前的配置，包括控制状态、资源限制、DNS 所有权和证书工作人员。成功的回滚使进程保持运行；如果回滚也失败，shoes 将以状态 1 退出，而不是服务部分生成。当旧监听器退出时，现有的 TCP 连接开始耗尽，最多可达 `global_settings.reload_grace_secs`。回滚后该截止日期仍然适用。控制器可以通过 [`DELETE /inbounds/NAME/connections`](/zh-cn/routing/clash-controller/#api行为) 提前结束某个监听器的连接。
 
 自动重载及回滚时，配置未变的直连出站 [WireGuard](/zh-cn/protocols/wireguard/) 设备及其现有流可继续运行。对等方丢失会话状态时，可发送 SIGHUP 重启所有 WireGuard 客户端。如果 WireGuard 服务器只有对等方、规则、DNS 或嗅探设置发生变化，任何重载都会让它继续运行：参见 [WireGuard 重载](/zh-cn/protocols/wireguard/#重载)。TUN、QUIC 和其他 WireGuard 设备在重载时会重启。回滚无法恢复已断开的会话。
 

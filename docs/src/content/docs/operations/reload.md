@@ -58,6 +58,8 @@ certificate workers. A successful rollback keeps the process running; if rollbac
 also fails, shoes exits with status 1 rather than serving a partial generation.
 Existing TCP connections begin draining when their old listeners retire, for up
 to `global_settings.reload_grace_secs`. That deadline still applies after rollback.
+The controller can end those of one listener earlier, with
+[`DELETE /inbounds/NAME/connections`](/routing/clash-controller/#api-behavior).
 Automatic reloads can keep unchanged direct outbound [WireGuard](/protocols/wireguard/)
 devices and their flows running, including through rollback. Use SIGHUP to
 restart all WireGuard clients, for example after a peer loses session state.
