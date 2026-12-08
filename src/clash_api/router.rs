@@ -315,6 +315,10 @@ async fn route(
             state.runtime.flows.cancel(id);
             no_content()
         }
+        (&Method::DELETE, ["inbounds", name, "connections"]) => {
+            state.runtime.flows.cancel_inbound(name);
+            no_content()
+        }
         _ if excluded(method, &parts) => error(
             StatusCode::NOT_IMPLEMENTED,
             "operation is not supported by Shoes",

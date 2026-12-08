@@ -13,6 +13,7 @@ use super::tcp_server_handler_factory::create_tcp_server_handler;
 
 use crate::async_stream::{AsyncFlushMessage, AsyncMessageStream, AsyncStream};
 use crate::config::{BindLocation, ResolvedConfig, ResolvedServerConfig, TcpConfig, Transport};
+use crate::control::flows::FlowContext;
 use crate::copy_bidirectional::copy_bidirectional;
 use crate::copy_bidirectional_message::copy_bidirectional_message;
 use crate::quic_server::start_quic_servers;
@@ -45,10 +46,11 @@ async fn run_tcp_server(
     tcp_config: TcpConfig,
     resolver: Arc<dyn Resolver>,
     server_handler: Arc<dyn TcpServerHandler>,
+    inbound: Option<Arc<FlowContext>>,
 ) -> std::io::Result<()> {
     let TcpConfig { no_delay } = tcp_config;
 
-    let mut tasks = crate::listener_tasks::ListenerTasks::new();
+    let mut tasks = crate::listener_tasks::ListenerTasks::new(inbound);
 
     loop {
         let accepted = tokio::select! {
@@ -97,8 +99,9 @@ async fn run_unix_server(
     listener: tokio::net::UnixListener,
     resolver: Arc<dyn Resolver>,
     server_handler: Arc<dyn TcpServerHandler>,
+    inbound: Option<Arc<FlowContext>>,
 ) -> std::io::Result<()> {
-    let mut tasks = crate::listener_tasks::ListenerTasks::new();
+    let mut tasks = crate::listener_tasks::ListenerTasks::new(inbound);
 
     loop {
         let accepted = tokio::select! {
@@ -633,6 +636,7 @@ async fn start_tcp_servers(
     // We should always have a direct entry.
     assert!(!rules.is_empty());
 
+    let inbound = FlowContext::of(&rules);
     let tcp_config = tcp_settings.unwrap_or_else(TcpConfig::default);
 
     let client_proxy_selector = Arc::new(
@@ -681,13 +685,14 @@ async fn start_tcp_servers(
                 let tcp_config = tcp_config.clone();
                 let resolver = resolver.clone();
                 let admission = sockets.admission.clone();
+                let inbound = inbound.clone();
                 handles.push(crate::network_tasks::spawn(async move {
                     // Uncommitted flows must not outlive rollback through graceful draining.
                     if let Some(admission) = admission {
                         admission.cancelled().await;
                     }
                     if let Err(error) =
-                        run_tcp_server(listener, tcp_config, resolver, tcp_handler).await
+                        run_tcp_server(listener, tcp_config, resolver, tcp_handler, inbound).await
                     {
                         error!("TCP listener stopped: {error}");
                     }
@@ -713,7 +718,9 @@ async fn start_tcp_servers(
                     if let Some(admission) = admission {
                         admission.cancelled().await;
                     }
-                    if let Err(error) = run_unix_server(listener, resolver, tcp_handler).await {
+                    if let Err(error) =
+                        run_unix_server(listener, resolver, tcp_handler, inbound).await
+                    {
                         error!("Unix listener stopped: {error}");
                     }
                 });

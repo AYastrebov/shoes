@@ -595,10 +595,7 @@ impl PreparedEndpoint {
 
     /// Where the controller accounts for the flows of an inbound endpoint.
     fn flows(&self) -> Option<Arc<FlowContext>> {
-        let rules = &self.config.inbound.as_ref()?.rules;
-        rules
-            .iter()
-            .find_map(|rule| rule.criteria.description.as_ref()?.context.clone())
+        FlowContext::of(self.config.inbound.as_ref()?.rules.iter())
     }
 
     async fn start(&self, dns: &mut DnsRegistry) -> stdio::Result<EndpointRuntime> {

@@ -208,7 +208,7 @@ and writes are limited to 1 MiB; remove obsolete entries only while shoes is sto
 
 Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,
 selector PUTs, node/group `/delay`, read-only `/rules`, `/connections` snapshots
-and DELETE cancellation, plus WebSocket/NDJSON `/traffic`, `/memory`, and `/logs`.
+and DELETE cancellation, `DELETE /inbounds/NAME/connections`, plus WebSocket/NDJSON `/traffic`, `/memory`, and `/logs`.
 Provider collections return `{"providers":{}}`. Traffic counters measure outbound
 application payload, not headers, padding, or retransmissions. Probes, internal
 DNS/carrier traffic, and unauthenticated camouflage/fallback forwarding are excluded;
@@ -238,6 +238,16 @@ about every two minutes. Connections are attributed by their source address in t
 tunnel. Totals continue across reloads, also for removed peers, and are not
 persisted. Peers with neither traffic nor a handshake are omitted, and at most
 16,384 peers are reported.
+
+`DELETE /inbounds/NAME/connections` ends everything that the listener `NAME` has
+accepted, and answers 204 whether or not there was anything. `NAME` is a connection's
+`inboundName`: the listener's `name`, or `inbound-N`. Deleting a connection by its ID
+ends only that one: a client that keeps a tunnel for many connections, as with AnyTLS
+and h2mux, opens further ones in it. This ends such tunnels as well, including those
+which a listener accepted before a [reload](/operations/reload/) that changed or
+removed it, and which would otherwise drain for up to `reload_grace_secs`. A listener
+that is still configured goes on accepting clients. TUN and WireGuard listeners have
+no tunnels to end, only connections.
 
 Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
 `clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and

@@ -26,6 +26,7 @@ const CLOSE_ERR_CODE_OK: u32 = 0x100; // HTTP3 ErrCodeNoError
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::control::flows::FlowContext;
 use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::quic_stream::QuicStream;
 use crate::resolver::Resolver;
@@ -827,6 +828,7 @@ async fn read_varint(
     Ok(value)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn start_hysteria2_server(
     bind_address: SocketAddr,
     quic_server_config: Arc<dyn quinn::crypto::ServerConfig>,
@@ -835,6 +837,7 @@ pub async fn start_hysteria2_server(
     resolver: Arc<dyn Resolver>,
     num_endpoints: usize,
     udp_enabled: bool,
+    inbound: Option<Arc<FlowContext>>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
@@ -865,8 +868,9 @@ pub async fn start_hysteria2_server(
         let resolver = resolver.clone();
         let client_proxy_selector = client_proxy_selector.clone();
         let hysteria2_password = hysteria2_password.clone();
+        let inbound = inbound.clone();
         let join_handle = crate::network_tasks::spawn(async move {
-            let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
+            let mut tasks = crate::listener_tasks::ListenerTasks::immediate(inbound);
             loop {
                 let conn = tokio::select! {
                     conn = endpoint.accept() => conn,

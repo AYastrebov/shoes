@@ -1,7 +1,7 @@
 use crate::atomic::AtomicU64;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -10,6 +10,7 @@ use tokio_util::sync::CancellationToken;
 use super::connection_notes::{ConnectionNotes, MAX_FLOWS, Note};
 use super::peers::{PeerKey, PeerStates, PeerTable, PeerTotals};
 use crate::address::{NetLocation, ResolvedLocation};
+use crate::config::ResolvedRuleConfig;
 
 /// Inbound scopes whose closed-flow totals are retained, shared across reloads.
 pub const MAX_SCOPE_TOTALS: usize = 16_384;
@@ -145,6 +146,8 @@ struct RegistryState {
     closed_scope_count: usize,
     // With the bytes of closed flows.
     peers: PeerStates,
+    // For inbounds with accepted connections, which own these across reloads.
+    accepted: BTreeMap<String, Weak<CancellationToken>>,
 }
 
 impl RegistryState {
@@ -183,6 +186,25 @@ pub struct FlowGuard {
 }
 
 impl FlowContext {
+    /// The context of a listener with these rules, if a controller tracks it.
+    pub fn of<'a>(rules: impl IntoIterator<Item = &'a ResolvedRuleConfig>) -> Option<Arc<Self>> {
+        rules
+            .into_iter()
+            .find_map(|rule| rule.criteria.description.as_ref()?.context.clone())
+    }
+
+    /// Accepts a connection, which ends when the token is cancelled.
+    pub fn accept(&self) -> Arc<CancellationToken> {
+        let accepted = &mut self.registry.state.lock().accepted;
+        if let Some(token) = accepted.get(&self.inbound).and_then(Weak::upgrade) {
+            return token;
+        }
+        accepted.retain(|_, token| token.strong_count() > 0);
+        let token = Arc::new(CancellationToken::new());
+        accepted.insert(self.inbound.clone(), Arc::downgrade(&token));
+        token
+    }
+
     pub fn register(
         &self,
         network: &str,
@@ -288,6 +310,27 @@ impl FlowRegistry {
     pub fn cancel(&self, id: &str) {
         let entry = self.state.lock().entries.get(id).cloned();
         if let Some(entry) = entry {
+            entry.cancel.cancel();
+        }
+    }
+
+    /// Ends what an inbound has accepted so far, even before a reload that changed or removed it.
+    pub fn cancel_inbound(&self, inbound: &str) {
+        let (accepted, entries) = {
+            let mut state = self.state.lock();
+            let entries: Vec<_> = state
+                .entries
+                .values()
+                .filter(|entry| entry.metadata.inbound_name == inbound)
+                .cloned()
+                .collect();
+            (state.accepted.remove(inbound), entries)
+        };
+        // Tunnels first, as they could start other flows.
+        if let Some(accepted) = accepted.and_then(|token| token.upgrade()) {
+            accepted.cancel();
+        }
+        for entry in entries {
             entry.cancel.cancel();
         }
     }

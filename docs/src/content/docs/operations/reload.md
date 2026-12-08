@@ -37,6 +37,8 @@ certificate workers. A successful rollback keeps the process running; if rollbac
 also fails, shoes exits with status 1 rather than serving a partial generation.
 Existing TCP connections begin draining when their old listeners retire, for up
 to `global_settings.reload_grace_secs`. That deadline still applies after rollback.
+The controller can end those of one listener earlier, with
+[`DELETE /inbounds/NAME/connections`](/routing/clash-controller/#api-behavior).
 TUN and QUIC services, and WireGuard clients, are stopped and restarted; their existing
 sessions are not migrated or restored by rollback. A WireGuard server keeps
 running when only its peers, rules, DNS, or sniffing changed: see

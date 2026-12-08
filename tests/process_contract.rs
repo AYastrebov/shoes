@@ -45,6 +45,10 @@ mod remote_rules;
 #[path = "cases/process_contract/clash_api.rs"]
 mod clash_api;
 
+#[cfg(unix)]
+#[path = "cases/process_contract/clash_api_inbounds.rs"]
+mod clash_api_inbounds;
+
 #[path = "cases/process_contract/config_tooling.rs"]
 mod config_tooling;
 

@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::control::flows::FlowContext;
 use crate::copy_bidirectional::copy_bidirectional_with_sizes;
 use crate::resolver::Resolver;
 use crate::routing::udp_relay::UdpRelay;
@@ -1145,6 +1146,7 @@ pub async fn start_tuic_server(
     resolver: Arc<dyn Resolver>,
     num_endpoints: usize,
     zero_rtt_handshake: bool,
+    inbound: Option<Arc<FlowContext>>,
 ) -> std::io::Result<Vec<JoinHandle<()>>> {
     let mut join_handles = vec![];
     let mut server_config = quinn::ServerConfig::with_crypto(quic_server_config);
@@ -1162,8 +1164,9 @@ pub async fn start_tuic_server(
         let client_proxy_selector = client_proxy_selector.clone();
         let uuid = uuid.clone();
         let password = password.clone();
+        let inbound = inbound.clone();
         let join_handle = crate::network_tasks::spawn(async move {
-            let mut tasks = crate::listener_tasks::ListenerTasks::immediate();
+            let mut tasks = crate::listener_tasks::ListenerTasks::immediate(inbound);
             loop {
                 let conn = tokio::select! {
                     conn = endpoint.accept() => conn,
