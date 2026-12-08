@@ -45,7 +45,10 @@ pub fn try_create_client_config(
                     webpki_verifier: Some(Arc::into_inner(webpki_verifier).unwrap()),
                 }))
         } else {
-            builder.with_webpki_verifier(webpki_verifier)
+            let verifier = Arc::new(crate::kvn::ChainVerifier(webpki_verifier));
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
         }
     } else if !server_fingerprints.is_empty() {
         builder
@@ -106,7 +109,8 @@ impl rustls::client::danger::ServerCertVerifier for ServerFingerprintVerifier {
         now: rustls::pki_types::UnixTime,
     ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         if let Some(ref webpki_verifier) = self.webpki_verifier {
-            let _ = webpki_verifier.verify_server_cert(
+            let _ = crate::kvn::verify_server_cert(
+                webpki_verifier,
                 end_entity,
                 intermediates,
                 server_name,
