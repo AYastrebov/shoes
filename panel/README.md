@@ -6,6 +6,7 @@ yet. It is a stack of commits on upstream's `master`, which is kept by rebasing:
 | Commits | What | From |
 | --- | --- | --- |
 | `panel: ...` | this file and `.github/workflows/panel.yml` | only here |
+| `Let the Clash controller end ...` | `DELETE /inbounds/NAME/connections` | `feat/close-inbound-connections` |
 | `Report per-peer WireGuard traffic ...` | `shoesPeerTotals` in `/connections` | `feat/wireguard-peer-totals` |
 | `Keep WireGuard servers running ...` | reloads that leave WireGuard clients connected | `feat/wireguard-reload` |
 | `Report per-scope traffic totals ...` | `shoesScopeTotals` in `/connections` | `feat/scope-totals`, [cfal/shoes#294](https://github.com/cfal/shoes/pull/294) |
@@ -21,8 +22,8 @@ The `kvn` branch, for the KVN app, is another such stack. They share only Amnezi
 
 With upstream's version, as in `Cargo.toml`, and a number of our own:
 
-    git tag panel-0.3.8-2
-    git push origin panel-0.3.8-2
+    git tag panel-0.3.8-3
+    git push origin panel-0.3.8-3
 
 CI publishes the release of that name, with the archives for x86_64 and ARM64 Linux (musl) that
 upstream's releases have too. The notes contain their checksums for shoes-panel's

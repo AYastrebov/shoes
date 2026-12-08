@@ -41,7 +41,7 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: 'cargo test --locked --lib -- wireguard control:: clash_api process:: tun::'
+      - run: 'cargo test --locked --lib -- wireguard control:: clash_api process:: tun:: listener_tasks'
       - run: cargo test --locked --test process_contract -- clash_api wireguard
 
   build:
