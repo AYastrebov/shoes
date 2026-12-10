@@ -6,8 +6,8 @@ import PackageDescription
 
 // The release workflow sets these in the commit that it tags. On the branch there is no release,
 // so build the framework with kvn/scripts/build-apple.sh and set SHOES_LOCAL_XCFRAMEWORK.
-let shoesRelease = "v0.0.0"
-let shoesChecksum = "0000000000000000000000000000000000000000000000000000000000000000"
+let shoesRelease = "v0.10.4"
+let shoesChecksum = "8be391c4d4e0a8114d42ab4a0d6262fbf43f8de685ec0574c70bd82a1dc967f4"
 
 let shoesFFI: Target =
     ProcessInfo.processInfo.environment["SHOES_LOCAL_XCFRAMEWORK"] != nil
