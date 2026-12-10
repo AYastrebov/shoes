@@ -8,6 +8,7 @@ It is a stack of commits on upstream's `master`, which is kept by rebasing, neve
 | Commits | What | From |
 | --- | --- | --- |
 | `kvn: ...` | `src/kvn`, `kvn`, `Package.swift`, `.github/workflows/kvn.yml`, and the hooks below | only here |
+| `Add Xray's XHTTP client request layout settings` | `src/xhttp`, `src/config/types/xhttp.rs` | `feat/xhttp-request-layout`, [cfal/shoes#305](https://github.com/cfal/shoes/pull/305) |
 | `Add SSTP and OpenConnect clients` | `src/vpn` | `feat/sstp-openconnect` |
 | the rest | AmneziaWG and Phobos, mostly in `src/wireguard` | `feat/amnezia-phobos`, [cfal/shoes#275](https://github.com/cfal/shoes/pull/275) |
 
