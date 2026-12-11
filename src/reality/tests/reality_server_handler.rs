@@ -319,6 +319,7 @@ async fn incompatible_hellos_and_small_targets_forward_unchanged() {
             max_client_version: None,
             cipher_suites: sc.cipher_suites,
             effective_selector: selector.clone(),
+            scope: None,
             inner_protocol: InnerProtocol::Normal(Box::new(PortForwardServerHandler::new(
                 vec![dest],
                 selector,
@@ -464,6 +465,7 @@ async fn authenticated_non_vision_oversized_preread_returns_error_without_panick
         max_client_version: None,
         cipher_suites: Vec::new(),
         effective_selector: selector.clone(),
+        scope: None,
         inner_protocol: InnerProtocol::Normal(Box::new(PortForwardServerHandler::new(
             vec![dest],
             selector,
@@ -543,6 +545,7 @@ async fn authenticated_vless_handoff_flushes_buffered_response() {
         max_client_version: None,
         cipher_suites: sc.cipher_suites,
         effective_selector: selector.clone(),
+        scope: None,
         inner_protocol: InnerProtocol::Normal(Box::new(
             VlessTcpServerHandler::new(
                 USER_ID,

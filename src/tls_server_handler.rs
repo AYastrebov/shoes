@@ -6,6 +6,7 @@ use rustc_hash::FxHashMap;
 
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::control::flows::FlowContext;
 use crate::crypto::{CryptoTlsStream, TlsConnection, TlsReadMode};
 use crate::naiveproxy::UserLookup;
 use crate::reality::{RealityServerTarget, setup_reality_server_stream};
@@ -62,6 +63,7 @@ pub enum TlsServerTarget {
         /// This selector is passed to inner handlers at construction and should be used
         /// for routing decisions. For Vision mode, this is passed to the VLESS setup function.
         effective_selector: Arc<ClientProxySelector>,
+        scope: Option<Arc<FlowContext>>,
         /// What to do after TLS termination - normal handler, Vision VLESS, or Naive
         inner_protocol: InnerProtocol,
     },
@@ -127,8 +129,10 @@ impl TcpServerHandler for TlsServerHandler {
                 certificate_source,
                 server_config,
                 effective_selector,
+                scope,
                 inner_protocol,
             } => {
+                crate::listener_tasks::enter_scope(scope.as_ref());
                 if parsed_client_hello.acme_alpn {
                     let config = certificate_source
                         .as_ref()
@@ -325,6 +329,7 @@ mod tests {
                     max_client_version: None,
                     cipher_suites: Vec::new(),
                     effective_selector: selector.clone(),
+                    scope: None,
                     inner_protocol: InnerProtocol::Normal(Box::new(PortForwardServerHandler::new(
                         vec![dest.clone()],
                         selector.clone(),
@@ -350,6 +355,7 @@ mod tests {
                             certificate_source: None,
                             server_config: Arc::new(server_config(&cert)),
                             effective_selector: selector.clone(),
+                            scope: None,
                             inner_protocol: InnerProtocol::Normal(Box::new(
                                 PortForwardServerHandler::new(vec![dest], selector),
                             )),
@@ -411,6 +417,7 @@ mod tests {
             certificate_source: None,
             server_config: Arc::new(server_config),
             effective_selector: selector.clone(),
+            scope: None,
             inner_protocol: InnerProtocol::Normal(Box::new(PortForwardServerHandler::new(
                 vec![NetLocation::new(
                     crate::address::Address::Ipv4(std::net::Ipv4Addr::LOCALHOST),

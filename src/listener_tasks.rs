@@ -3,14 +3,40 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures::future::select_all;
 use parking_lot::Mutex;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::control::flows::FlowContext;
 
 tokio::task_local! {
     static QUIC_RETIREMENTS: QuicRetirements;
+    static ENTERED: mpsc::UnboundedSender<Arc<CancellationToken>>;
+}
+
+/// Has the accepted connection that this task serves also end with `scope`, which is that of
+/// the target it has come to. Targets without rules of their own have none.
+pub(crate) fn enter_scope(scope: Option<&Arc<FlowContext>>) {
+    if let Some(scope) = scope {
+        let _ = ENTERED.try_with(|entered| entered.send(scope.accept()));
+    }
+}
+
+/// Returns when a token is cancelled: the first one, or one that came later.
+async fn cancelled(
+    first: Arc<CancellationToken>,
+    mut later: mpsc::UnboundedReceiver<Arc<CancellationToken>>,
+) {
+    let mut tokens = vec![first];
+    loop {
+        let token = tokio::select! {
+            _ = select_all(tokens.iter().map(|token| Box::pin(token.cancelled()))) => return,
+            Some(token) = later.recv() => token,
+        };
+        tokens.push(token);
+    }
 }
 
 /// Collects listener socket releases without including outbound QUIC used by draining TCP tasks.
@@ -96,7 +122,7 @@ impl Drop for QuicListener {
 }
 
 /// Accepted connections may drain after reload, but cannot outlive its deadline.
-/// The controller can end those of one inbound earlier.
+/// The controller can end those of one inbound, or of one of its scopes, earlier.
 pub(crate) struct ListenerTasks {
     tasks: JoinSet<()>,
     grace: Duration,
@@ -126,10 +152,15 @@ impl ListenerTasks {
             crate::network_tasks::spawn_in(&mut self.tasks, future);
             return;
         };
-        let closed = inbound.accept();
+        let accepted = inbound.accept();
         crate::network_tasks::spawn_in(&mut self.tasks, async move {
+            let (entered, scopes) = mpsc::unbounded_channel();
             // Dropping a connection's future ends the streams of its tunnel, too.
-            closed.run_until_cancelled(future).await;
+            tokio::select! {
+                biased;
+                _ = cancelled(accepted, scopes) => {}
+                _ = ENTERED.scope(entered, future) => {}
+            }
         });
     }
 
@@ -310,6 +341,74 @@ mod tests {
         accepted_later.await.unwrap_err();
         registry.cancel_inbound("missing");
         assert!(is_open(&mut unrelated));
+    }
+
+    #[tokio::test]
+    async fn closing_a_scope_leaves_the_rest_of_its_inbound() {
+        let registry = Arc::new(crate::control::flows::FlowRegistry::default());
+        let context = |inbound: &str, scope: &str| {
+            Arc::new(FlowContext {
+                registry: registry.clone(),
+                generation: 1,
+                inbound: inbound.into(),
+                scope: scope.into(),
+                protocol: "Socks5".into(),
+                peers: None,
+            })
+        };
+        let mut shared = ListenerTasks::new(Some(context("shared", "root")));
+        let mut other = ListenerTasks::new(Some(context("other", "root")));
+        // A connection in the scopes of the targets that it comes to, one after the other.
+        let connection = |tasks: &mut ListenerTasks, scopes: &[Arc<FlowContext>]| {
+            let (open, closed) = oneshot::channel::<()>();
+            let scopes = scopes.to_vec();
+            tasks.spawn(async move {
+                let _open = open;
+                for scope in &scopes {
+                    tokio::task::yield_now().await;
+                    enter_scope(Some(scope));
+                }
+                std::future::pending::<()>().await;
+            });
+            closed
+        };
+        let ws = |inbound, index| context(inbound, &format!("root/tls/a/websocket/{index}"));
+        let mut without = connection(&mut shared, &[]);
+        let first = connection(&mut shared, &[ws("shared", 1)]);
+        let nested = connection(
+            &mut shared,
+            &[context("shared", "root/tls/a"), ws("shared", 1)],
+        );
+        let mut tenth = connection(&mut shared, &[ws("shared", 10)]);
+        let mut elsewhere = connection(&mut other, &[ws("other", 1)]);
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let is_open = |connection: &mut oneshot::Receiver<()>| {
+            connection.try_recv() == Err(oneshot::error::TryRecvError::Empty)
+        };
+
+        registry.cancel_scope("shared", "root/tls/a/websocket/1");
+        first.await.unwrap_err();
+        nested.await.unwrap_err();
+        for connection in [&mut without, &mut tenth, &mut elsewhere] {
+            assert!(is_open(connection));
+        }
+
+        // A scope ends with the one around it, and what is accepted afterwards goes on.
+        let mut later = connection(&mut shared, &[ws("shared", 1)]);
+        registry.cancel_scope("shared", "root/tls/a");
+        tenth.await.unwrap_err();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(is_open(&mut later) && is_open(&mut without));
+        registry.cancel_scope("shared", "missing");
+        assert!(is_open(&mut later));
+        registry.cancel_inbound("shared");
+        later.await.unwrap_err();
+        without.await.unwrap_err();
+        assert!(is_open(&mut elsewhere));
     }
 
     #[tokio::test]
