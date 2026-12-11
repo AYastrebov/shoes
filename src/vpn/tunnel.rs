@@ -12,7 +12,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use log::{info, warn};
+use log::{debug, info, warn};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -70,6 +70,8 @@ struct Live {
     stack: StackHandle,
     v4: bool,
     v6: bool,
+    /// The DNS servers the server gave.
+    dns: Arc<[IpAddr]>,
 }
 
 /// A session, from the start of its setup.
@@ -170,9 +172,9 @@ impl Tunnel {
                         ..Default::default()
                     },
                 )?;
-                Ok((link.session, stack, v4, v6))
+                Ok((link.session, stack, v4, v6, link.dns))
             });
-            let (session, mut stack, v4, v6) = match opened {
+            let (session, mut stack, v4, v6, dns) = match opened {
                 Ok(opened) => opened,
                 Err(error) => {
                     warn!("{label}: no session with {location}: {error}");
@@ -195,6 +197,7 @@ impl Tunnel {
                 stack: stack.handle.clone(),
                 v4,
                 v6,
+                dns: dns.into(),
             })));
             let ended = tokio::select! {
                 ended = session.run(ports, &state) => ended,
@@ -231,10 +234,23 @@ fn shared_tunnel(config: &ResolvedClientConfig, vpn: &Arc<dyn Vpn>) -> io::Resul
 
 type Routed = (Arc<dyn CarrierDialer>, Arc<Tunnel>);
 
+const DNS_PORT: u16 = 53;
+
+/// Those of `addresses` that the session can carry.
+fn carried(live: &Live, addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    addresses
+        .into_iter()
+        .map(|a| SocketAddr::new(a.ip().to_canonical(), a.port()))
+        .filter(|a| if a.is_ipv4() { live.v4 } else { live.v6 })
+        .collect()
+}
+
 pub(super) struct Connector {
     location: NetLocation,
     resolver: Arc<dyn Resolver>,
     vpn: Arc<dyn Vpn>,
+    /// Stands for the session's DNS servers on port 53.
+    session_dns_alias: Option<IpAddr>,
     /// Used at the first hop.
     tunnel: Arc<Tunnel>,
     /// Used behind other hops. The dialers keep the identities in their keys from being reused.
@@ -255,16 +271,21 @@ impl Connector {
         config: &ResolvedClientConfig,
         resolver: Arc<dyn Resolver>,
     ) -> io::Result<Option<Self>> {
-        let vpn: Arc<dyn Vpn> = match &config.protocol {
-            ResolvedClientProxyConfig::Sstp(sstp) => Arc::new(Sstp::new(&config.address, sstp)?),
-            ResolvedClientProxyConfig::Openconnect(openconnect) => {
-                Arc::new(OpenConnect::new(&config.address, openconnect)?)
-            }
+        let (vpn, session_dns_alias): (Arc<dyn Vpn>, _) = match &config.protocol {
+            ResolvedClientProxyConfig::Sstp(sstp) => (
+                Arc::new(Sstp::new(&config.address, sstp)?),
+                sstp.session_dns_alias,
+            ),
+            ResolvedClientProxyConfig::Openconnect(openconnect) => (
+                Arc::new(OpenConnect::new(&config.address, openconnect)?),
+                openconnect.session_dns_alias,
+            ),
             _ => return Ok(None),
         };
         Ok(Some(Self {
             location: config.address.clone(),
             resolver,
+            session_dns_alias,
             tunnel: shared_tunnel(config, &vpn)?,
             vpn,
             routed: Mutex::default(),
@@ -285,19 +306,51 @@ impl Connector {
         tunnel.clone()
     }
 
+    /// The session's DNS servers, if `target` is the alias that stands for them.
+    fn session_dns(
+        &self,
+        live: &Live,
+        target: &ResolvedLocation,
+    ) -> Option<io::Result<Vec<SocketAddr>>> {
+        let alias = self.session_dns_alias?.to_canonical();
+        // Only the address itself: a name that resolves to it is not the alias.
+        let address = target.location().to_socket_addr_nonblocking()?;
+        if address.port() != DNS_PORT || address.ip().to_canonical() != alias {
+            return None;
+        }
+        let servers = carried(
+            live,
+            live.dns
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, DNS_PORT))
+                .collect(),
+        );
+        if servers.is_empty() {
+            return Some(Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!(
+                    "{}: {alias} stands for the server's DNS, and the server gave none that the session carries",
+                    self.vpn.label()
+                ),
+            )));
+        }
+        debug!(
+            "{}: {alias} is the server's DNS at {servers:?}",
+            self.vpn.label()
+        );
+        Some(Ok(servers))
+    }
+
     /// The destination's addresses that the session can carry.
     async fn addresses(
         &self,
         live: &Live,
         target: &ResolvedLocation,
     ) -> io::Result<Vec<SocketAddr>> {
-        let carried = |addresses: Vec<SocketAddr>| -> Vec<SocketAddr> {
-            addresses
-                .into_iter()
-                .map(|a| SocketAddr::new(a.ip().to_canonical(), a.port()))
-                .filter(|a| if a.is_ipv4() { live.v4 } else { live.v6 })
-                .collect()
-        };
+        if let Some(servers) = self.session_dns(live, target) {
+            return servers;
+        }
+        let carried = |addresses| carried(live, addresses);
         // Rules keep one resolved address, which can be of the wrong family.
         let mut addresses = carried(target.resolved_addr().into_iter().collect());
         if addresses.is_empty() {

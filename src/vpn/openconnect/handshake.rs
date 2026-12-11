@@ -89,6 +89,7 @@ impl Vpn for OpenConnect {
         let v6 = link.ipv6.map(|(address, _)| address.into());
         Ok(session::Link {
             addresses: v4.into_iter().chain(v6).collect(),
+            dns: link.dns.clone(),
             mtu: link.mtu,
             session: Box::new(established),
         })
