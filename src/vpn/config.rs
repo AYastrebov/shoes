@@ -1,6 +1,6 @@
 //! YAML settings of the SSTP and OpenConnect clients.
 
-use std::{collections::HashSet, fmt, io};
+use std::{collections::HashSet, fmt, io, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -95,7 +95,19 @@ impl VpnTlsConfig {
     }
 }
 
-fn validate_common(label: &str, mtu: u16, secret: Option<&Redacted>) -> io::Result<()> {
+fn validate_common(
+    label: &str,
+    mtu: u16,
+    secret: Option<&Redacted>,
+    session_dns_alias: Option<IpAddr>,
+) -> io::Result<()> {
+    if let Some(alias) = session_dns_alias
+        && (alias.is_unspecified() || alias.is_multicast() || alias.is_loopback())
+    {
+        return Err(invalid(format!(
+            "{label} session_dns_alias must be an address a connection can be made to, not {alias}"
+        )));
+    }
     // Above 1500 gains nothing; 576 is IPv4's minimum reassembly size.
     if !(576..=1500).contains(&mtu) {
         return Err(invalid(format!(
@@ -144,6 +156,11 @@ pub struct SstpClientConfig {
     /// Keenetic's camouflage mode: the query string the SSTP URI must carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camouflage_secret: Option<Redacted>,
+    /// Stands for the DNS servers the session was given: a connection to this address on port 53,
+    /// TCP or UDP, goes to them instead. Lets a DNS server entry use the server's resolver, whose
+    /// address is unknown until the session is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_dns_alias: Option<IpAddr>,
 }
 
 impl SstpClientConfig {
@@ -176,7 +193,12 @@ impl SstpClientConfig {
                 "SSTP auth must list at least one of mschapv2 and pap, each at most once",
             ));
         }
-        validate_common("SSTP", self.mtu, self.camouflage_secret.as_ref())?;
+        validate_common(
+            "SSTP",
+            self.mtu,
+            self.camouflage_secret.as_ref(),
+            self.session_dns_alias,
+        )?;
         self.tls.validate("SSTP")
     }
 }
@@ -204,6 +226,11 @@ pub struct OpenConnectClientConfig {
     /// Camouflage mode of ocserv and Keenetic: the query string the login URI must carry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camouflage_secret: Option<Redacted>,
+    /// Stands for the DNS servers the session was given: a connection to this address on port 53,
+    /// TCP or UDP, goes to them instead. Lets a DNS server entry use the server's resolver, whose
+    /// address is unknown until the session is up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_dns_alias: Option<IpAddr>,
 }
 
 impl OpenConnectClientConfig {
@@ -231,7 +258,12 @@ impl OpenConnectClientConfig {
                 "OpenConnect path must be an absolute path such as \"/\" or \"/group\", without a query or spaces",
             ));
         }
-        validate_common("OpenConnect", self.mtu, self.camouflage_secret.as_ref())?;
+        validate_common(
+            "OpenConnect",
+            self.mtu,
+            self.camouflage_secret.as_ref(),
+            self.session_dns_alias,
+        )?;
         self.tls.validate("OpenConnect")
     }
 }
@@ -279,6 +311,10 @@ mod tests {
                 ("/protocol/tls/server_fingerprints", json!("any")),
                 ("/protocol/tls/server_fingerprints", json!("zz")),
                 ("/protocol/tls/sni_hostname", json!("not a name")),
+                ("/protocol/session_dns_alias", json!("0.0.0.0")),
+                ("/protocol/session_dns_alias", json!("127.0.0.1")),
+                ("/protocol/session_dns_alias", json!("ff02::1")),
+                ("/protocol/session_dns_alias", json!("dns.example.com")),
                 ("/transport", json!("quic")),
                 ("/address", json!(":443")),
             ] {
@@ -293,6 +329,7 @@ mod tests {
                 json!({"verify": false, "server_fingerprints": [PIN]}),
             )
             .unwrap();
+            load(kind, "/protocol/session_dns_alias", json!("10.0.0.1")).unwrap();
             for outer in ["tls", "websocket"] {
                 let inner = json!({"type": kind, "username": "alice", "password": "s3cret"});
                 let error =
