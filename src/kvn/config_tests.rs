@@ -36,8 +36,12 @@ fn config(protocol: &str, chain: &str) -> String {
 }
 
 async fn check(name: &str, protocol: &str, chain: &str) {
-    let configs = crate::config::load_config_str(&config(protocol, chain))
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
+    check_yaml(name, &config(protocol, chain)).await;
+}
+
+async fn check_yaml(name: &str, yaml: &str) {
+    let configs =
+        crate::config::load_config_str(yaml).unwrap_or_else(|error| panic!("{name}: {error}"));
     let validated = crate::config::compile_configs(configs)
         .await
         .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -132,5 +136,58 @@ async fn vpns() {
             "",
         )
         .await;
+    }
+}
+
+/// An SSTP or OpenConnect server with the DNS left alone: every query answered through the
+/// server's own DNS, at the alias, through the rule's hop. As KVN's `ServerDnsTest` writes it.
+#[tokio::test]
+async fn server_dns() {
+    for protocol in ["openconnect", "sstp"] {
+        let hop = |indent: &str| {
+            [
+                "address: \"203.0.113.9:443\"",
+                "protocol:",
+                &format!("  type: {protocol}"),
+                "  username: \"u\"",
+                "  password: \"p\"",
+                "  camouflage_secret: \"abc\"",
+                "  session_dns_alias: \"192.0.2.53\"",
+                "  tls:",
+                "    sni_hostname: \"router.example\"",
+            ]
+            .map(|line| format!("{indent}{line}"))
+            .join("\n")
+        };
+        let yaml = format!(
+            r#"
+- device_fd: 0
+  address: "10.0.0.2"
+  netmask: "255.255.255.0"
+  mtu: 9000
+  tcp_enabled: true
+  udp_enabled: true
+  dns_hijack: true
+  dns:
+    servers:
+      - url: "tcp://192.0.2.53:53"
+        client_chain:
+{}
+        ip_strategy: ipv4_then_ipv6
+        timeout_secs: 5
+  rules:
+    - masks: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16", "::1/128", "fc00::/7"]
+      action: block
+    - masks: ["0.0.0.0/1", "128.0.0.0/1"]
+      action: allow
+      client_chain:
+{}
+    - masks: "::/0"
+      action: block
+"#,
+            hop("          "),
+            hop("        ")
+        );
+        check_yaml(protocol, &yaml).await;
     }
 }
