@@ -59,6 +59,13 @@ impl Vpn for Sstp {
         let mtu = established.mtu;
         Ok(session::Link {
             addresses: vec![established.link.address.into()],
+            dns: established
+                .link
+                .dns
+                .iter()
+                .copied()
+                .map(Into::into)
+                .collect(),
             mtu,
             session: Box::new(established),
         })
