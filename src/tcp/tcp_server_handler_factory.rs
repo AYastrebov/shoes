@@ -13,6 +13,7 @@ use crate::config::{
     ResolvedShadowTlsServerConfig, ResolvedShadowTlsServerHandshakeConfig, ResolvedTlsServerConfig,
     ResolvedWebsocketServerConfig, ShadowsocksConfig,
 };
+use crate::control::flows::FlowContext;
 use crate::http_handler::HttpTcpServerHandler;
 use crate::mixed_handler::MixedTcpServerHandler;
 use crate::naiveproxy::UserLookup;
@@ -521,6 +522,7 @@ fn create_tls_server_target(
         )?,
     );
 
+    let flow_scope = FlowContext::of(override_rules.iter());
     let effective_selector = if !override_rules.is_empty() {
         create_override_selector(override_rules, client_proxy_selector, resolver)?
     } else {
@@ -559,6 +561,7 @@ fn create_tls_server_target(
         certificate_source: certificate_binding,
         server_config,
         effective_selector,
+        scope: flow_scope,
         inner_protocol,
     })
 }
@@ -609,6 +612,7 @@ fn create_shadow_tls_server_target(
         }
     };
 
+    let flow_scope = FlowContext::of(override_rules.iter());
     let effective_selector = if !override_rules.is_empty() {
         create_override_selector(override_rules, client_proxy_selector, resolver)?
     } else {
@@ -617,11 +621,9 @@ fn create_shadow_tls_server_target(
 
     let handler = create_handler(protocol, &effective_selector, resolver, bind_ip, scope)?;
 
-    Ok(TlsServerTarget::ShadowTls(ShadowTlsServerTarget::new(
-        password,
-        target_handshake,
-        handler,
-    )))
+    Ok(TlsServerTarget::ShadowTls(
+        ShadowTlsServerTarget::new(password, target_handshake, handler).with_scope(flow_scope),
+    ))
 }
 
 fn create_reality_server_target(
@@ -664,6 +666,7 @@ fn create_reality_server_target(
         .map(|s| crate::reality::decode_short_id(&s))
         .collect::<std::io::Result<_>>()?;
 
+    let flow_scope = FlowContext::of(override_rules.iter());
     let effective_selector = if !override_rules.is_empty() {
         create_override_selector(override_rules, client_proxy_selector, resolver)?
     } else {
@@ -725,6 +728,7 @@ fn create_reality_server_target(
         max_client_version,
         cipher_suites: cipher_suites.into_vec(),
         effective_selector,
+        scope: flow_scope,
         inner_protocol,
         dest_client_chain,
     }))
@@ -763,6 +767,7 @@ fn create_websocket_server_target(
             .collect::<FxHashMap<_, _>>()
     });
 
+    let flow_scope = FlowContext::of(override_rules.iter());
     let effective_selector = if !override_rules.is_empty() {
         create_override_selector(override_rules, client_proxy_selector, resolver)?
     } else {
@@ -779,6 +784,7 @@ fn create_websocket_server_target(
             early_data_header_name.as_deref(),
         ),
         ping_type,
+        scope: flow_scope,
         handler,
     })
 }

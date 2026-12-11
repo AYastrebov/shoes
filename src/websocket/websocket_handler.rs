@@ -19,6 +19,7 @@ use crate::address::ResolvedLocation;
 use crate::async_stream::AsyncMessageStream;
 use crate::async_stream::AsyncStream;
 use crate::config::WebsocketPingType;
+use crate::control::flows::FlowContext;
 use crate::prepend_stream::PrependStream;
 use crate::stream_reader::StreamReader;
 use crate::tcp::tcp_handler::{
@@ -31,6 +32,7 @@ pub struct WebsocketServerTarget {
     pub matching_headers: Option<FxHashMap<String, String>>,
     pub early_data: EarlyData,
     pub ping_type: WebsocketPingType,
+    pub scope: Option<Arc<FlowContext>>,
     pub handler: Box<dyn TcpServerHandler>,
 }
 
@@ -190,6 +192,7 @@ mod request_tests {
             matching_path: None,
             matching_headers: None,
             ping_type: WebsocketPingType::Disabled,
+            scope: None,
             // SOCKS reads the client's greeting before writing anything.
             handler: Box::new(SocksTcpServerHandler::new(
                 None,
@@ -336,9 +339,11 @@ impl TcpServerHandler for WebsocketTcpServerHandler {
             matching_path,
             early_data,
             ping_type,
+            scope,
             handler,
             ..
         } = server_target;
+        crate::listener_tasks::enter_scope(scope.as_ref());
         let automatic = auto_early_data
             .then(|| EarlyData::new(AUTO_MAX_EARLY_DATA, Some(AUTO_EARLY_DATA_HEADER)));
         let early_data = automatic.as_ref().unwrap_or(early_data);

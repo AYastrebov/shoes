@@ -146,8 +146,8 @@ struct RegistryState {
     closed_scope_count: usize,
     // With the bytes of closed flows.
     peers: PeerStates,
-    // For inbounds with accepted connections, which own these across reloads.
-    accepted: BTreeMap<String, Weak<CancellationToken>>,
+    // By inbound, then scope: for accepted connections, which own these across reloads.
+    accepted: BTreeMap<String, BTreeMap<String, Weak<CancellationToken>>>,
 }
 
 impl RegistryState {
@@ -193,15 +193,25 @@ impl FlowContext {
             .find_map(|rule| rule.criteria.description.as_ref()?.context.clone())
     }
 
-    /// Accepts a connection, which ends when the token is cancelled.
+    /// Accepts a connection into this scope. It ends when the token is cancelled.
     pub fn accept(&self) -> Arc<CancellationToken> {
         let accepted = &mut self.registry.state.lock().accepted;
-        if let Some(token) = accepted.get(&self.inbound).and_then(Weak::upgrade) {
+        if let Some(token) = accepted
+            .get(&self.inbound)
+            .and_then(|scopes| scopes.get(&self.scope))
+            .and_then(Weak::upgrade)
+        {
             return token;
         }
-        accepted.retain(|_, token| token.strong_count() > 0);
+        accepted.retain(|_, scopes| {
+            scopes.retain(|_, token| token.strong_count() > 0);
+            !scopes.is_empty()
+        });
         let token = Arc::new(CancellationToken::new());
-        accepted.insert(self.inbound.clone(), Arc::downgrade(&token));
+        accepted
+            .entry(self.inbound.clone())
+            .or_default()
+            .insert(self.scope.clone(), Arc::downgrade(&token));
         token
     }
 
@@ -316,18 +326,41 @@ impl FlowRegistry {
 
     /// Ends what an inbound has accepted so far, even before a reload that changed or removed it.
     pub fn cancel_inbound(&self, inbound: &str) {
-        let (accepted, entries) = {
+        self.cancel_accepted(inbound, |_| true);
+    }
+
+    /// The same for one scope of an inbound, with the scopes inside it.
+    pub fn cancel_scope(&self, inbound: &str, scope: &str) {
+        self.cancel_accepted(inbound, |other| {
+            other
+                .strip_prefix(scope)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        });
+    }
+
+    fn cancel_accepted(&self, inbound: &str, ends: impl Fn(&str) -> bool) {
+        let mut accepted = Vec::new();
+        let entries: Vec<_> = {
             let mut state = self.state.lock();
-            let entries: Vec<_> = state
+            if let Some(scopes) = state.accepted.get_mut(inbound) {
+                // Those accepted from now on get a new token.
+                scopes.retain(|scope, token| {
+                    let ends = ends(scope);
+                    if ends {
+                        accepted.extend(token.upgrade());
+                    }
+                    !ends
+                });
+            }
+            state
                 .entries
                 .values()
-                .filter(|entry| entry.metadata.inbound_name == inbound)
+                .filter(|entry| entry.metadata.inbound_name == inbound && ends(&entry.scope))
                 .cloned()
-                .collect();
-            (state.accepted.remove(inbound), entries)
+                .collect()
         };
         // Tunnels first, as they could start other flows.
-        if let Some(accepted) = accepted.and_then(|token| token.upgrade()) {
+        for accepted in accepted {
             accepted.cancel();
         }
         for entry in entries {

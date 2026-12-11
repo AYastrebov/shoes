@@ -210,6 +210,7 @@ impl TcpServerHandler for PassThrough {
 
 fn target(path: &str, max: usize, header: Option<&str>) -> WebsocketServerTarget {
     WebsocketServerTarget {
+        scope: None,
         matching_path: Some(path.into()),
         matching_headers: None,
         early_data: EarlyData::new(max, header),

@@ -9,6 +9,7 @@ use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::client_proxy_chain::ClientProxyChain;
 use crate::client_proxy_selector::ClientProxySelector;
+use crate::control::flows::FlowContext;
 use crate::crypto::tls_deframer::TlsDeframer;
 use crate::crypto::{CryptoTlsStream, TlsReadMode};
 use crate::prepend_stream::PrependStream;
@@ -35,6 +36,7 @@ pub struct RealityServerTarget {
     /// For Vision mode, this is passed to the VLESS setup function.
     /// Inner handler already has this selector from construction.
     pub effective_selector: Arc<ClientProxySelector>,
+    pub scope: Option<Arc<FlowContext>>,
     /// What to do after Reality termination - normal handler, Vision VLESS, or Naive
     pub inner_protocol: InnerProtocol,
     /// Client chain for connecting to dest server (for fallback connections).
@@ -61,6 +63,7 @@ pub async fn setup_reality_server_stream(
     parsed_client_hello: ParsedClientHello,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<TcpServerSetupResult> {
+    crate::listener_tasks::enter_scope(target.scope.as_ref());
     let client_hello_frame = &parsed_client_hello.client_hello_frame;
     let client_pending = Bytes::copy_from_slice(parsed_client_hello.client_reader.unparsed_data());
     log::debug!(

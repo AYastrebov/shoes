@@ -802,6 +802,7 @@ fn tls_handler(
         effective_selector: Arc::new(crate::client_proxy_selector::ClientProxySelector::new(
             vec![],
         )),
+        scope: None,
         inner_protocol: crate::tls_server_handler::InnerProtocol::Normal(Box::new(CountProxy(
             count,
         ))),
