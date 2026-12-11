@@ -13,7 +13,8 @@ use crate::config::ResolvedClientProxyConfig;
 use crate::option_util::{NoneOrOne, NoneOrSome};
 use crate::vpn::config::{OpenConnectClientConfig, VpnTlsConfig};
 use crate::vpn::testing::{
-    Client, echo_through, location, payload, selector, socks_proxy, udp_echo, wait_for,
+    Client, DNS_ANSWER, DNS_PORT, echo_through, location, lookup, payload, selector, socks_proxy,
+    udp_echo, wait_for,
 };
 
 const PASSWORD: &str = "correct horse";
@@ -31,6 +32,7 @@ fn config_for(server: &TestServer, password: &str) -> OpenConnectClientConfig {
             sni_hostname: NoneOrOne::Unspecified,
         },
         camouflage_secret: None,
+        session_dns_alias: None,
     }
 }
 
@@ -604,5 +606,44 @@ async fn the_vpn_is_reached_through_another_hop() {
     let selector = selector(serde_json::json!([socks, chain_hop(&server)]));
     echo_through(&selector, echo()).await;
     assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert_eq!(server.stats.sessions.load(Ordering::SeqCst), 1);
+}
+
+/// Stands for the server's DNS. Nothing in the tests is at this address.
+const ALIAS: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 0, 2, 53);
+
+fn with_alias(server: &TestServer) -> Client {
+    let mut config = config_for(server, PASSWORD);
+    config.session_dns_alias = Some(ALIAS.into());
+    connector_with(server, config)
+}
+
+/// The alias reaches the DNS server the server gave, over TCP and UDP; on another port it is
+/// an address like any other.
+#[tokio::test]
+async fn the_alias_reaches_the_servers_dns() {
+    let server = testing::start(Options::default()).await;
+    let connector = with_alias(&server);
+    let answers = lookup(&connector, location(ALIAS, DNS_PORT)).await.unwrap();
+    assert_eq!(answers, [DNS_ANSWER; 2]);
+    tcp_echo(&connector, b"elsewhere").await.unwrap();
+}
+
+/// A server that gave no DNS server: the alias fails at once and says why, so that a DNS
+/// client can try its next server, and the session goes on.
+#[tokio::test]
+async fn the_alias_without_a_dns_server_fails_and_says_so() {
+    let server = testing::start(Options {
+        dns: false,
+        ..Options::default()
+    })
+    .await;
+    let connector = with_alias(&server);
+    let err = lookup(&connector, location(ALIAS, DNS_PORT))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrNotAvailable, "{err}");
+    assert!(err.to_string().contains("gave none"), "{err}");
+    tcp_echo(&connector, b"still up").await.unwrap();
     assert_eq!(server.stats.sessions.load(Ordering::SeqCst), 1);
 }

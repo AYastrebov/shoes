@@ -27,6 +27,8 @@ pub(super) trait Vpn: Send + Sync {
 /// An open link, whose packets do not flow until `session` runs.
 pub(super) struct Link {
     pub addresses: Vec<IpAddr>,
+    /// The DNS servers the server gave, preferred first.
+    pub dns: Vec<IpAddr>,
     pub mtu: u16,
     pub session: Box<dyn Session>,
 }

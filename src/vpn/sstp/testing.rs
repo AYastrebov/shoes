@@ -26,7 +26,6 @@ use crate::vpn::testing::{RecordCounter, certificate, far_side};
 
 pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 1);
 pub const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 2);
-pub const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 53);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ServerAuth {
@@ -518,7 +517,7 @@ impl Session {
         for (kind, value) in &options {
             match (*kind, value.as_slice()) {
                 (3, v) if v != CLIENT_IP.octets() => nak.push((3, CLIENT_IP.octets().to_vec())),
-                (129, v) if v != DNS_IP.octets() => nak.push((129, DNS_IP.octets().to_vec())),
+                (129, v) if v != SERVER_IP.octets() => nak.push((129, SERVER_IP.octets().to_vec())),
                 _ => {}
             }
         }

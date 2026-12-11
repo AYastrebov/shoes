@@ -1,7 +1,7 @@
 //! End to end: the SSTP connector against the server double in
 //! `testing.rs`, TCP and UDP echoed through the whole path.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -15,7 +15,8 @@ use crate::option_util::{NoneOrOne, NoneOrSome};
 use crate::resolver::{ResolveFuture, Resolver};
 use crate::vpn::config::{SstpAuthMethod, SstpClientConfig, VpnTlsConfig};
 use crate::vpn::testing::{
-    Client, echo_through, location, payload, selector, socks_proxy, udp_echo, wait_for,
+    Client, DNS_ANSWER, DNS_PORT, echo_through, location, lookup, payload, selector, socks_proxy,
+    udp_echo, wait_for,
 };
 
 /// The server's certificate is self-signed and pinned, the way a user with
@@ -41,6 +42,7 @@ fn config_for(server: &TestServer, auth: Vec<SstpAuthMethod>, password: &str) ->
             sni_hostname: NoneOrOne::Unspecified,
         },
         camouflage_secret: None,
+        session_dns_alias: None,
     }
 }
 
@@ -379,6 +381,72 @@ async fn the_vpn_is_reached_through_another_hop() {
     let selector = selector(serde_json::json!([socks, chain_hop(&server)]));
     echo_through(&selector, echo()).await;
     assert_eq!(connections.load(Ordering::SeqCst), 1);
+    assert_eq!(server.stats.sessions.load(Ordering::SeqCst), 1);
+}
+
+/// Stands for the server's DNS. Nothing in the tests is at this address.
+const ALIAS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
+
+/// The alias reaches the DNS server the server gave, over TCP and UDP; other addresses stay
+/// what they are.
+#[tokio::test]
+async fn the_alias_reaches_the_servers_dns() {
+    let server = testing::start(Options::default()).await;
+    let mut config = config_for(&server, vec![SstpAuthMethod::Mschapv2], PASSWORD);
+    config.session_dns_alias = Some(ALIAS.into());
+    let connector = connector_with(&server, config);
+    let answers = lookup(&connector, location(ALIAS, DNS_PORT)).await.unwrap();
+    assert_eq!(answers, [DNS_ANSWER; 2]);
+    let answers = lookup(&connector, location(SERVER_IP, DNS_PORT))
+        .await
+        .unwrap();
+    assert_eq!(answers, [DNS_ANSWER; 2]);
+    tcp_echo(&connector, b"elsewhere").await.unwrap();
+}
+
+/// As KVN configures it: a DNS server at the alias, through the client group the rule uses,
+/// resolves through the server's DNS and shares the rule's session.
+#[tokio::test]
+async fn a_dns_server_at_the_alias_shares_the_rules_session() {
+    let server = testing::start(Options::default()).await;
+    let mut hop = chain_hop(&server);
+    hop["protocol"]["session_dns_alias"] = ALIAS.to_string().into();
+    let configs = serde_json::from_value(serde_json::json!([
+        {"client_group": "vpn", "client_chains": [hop]},
+        {
+            "dns_group": "server",
+            "dns_servers": [{"url": format!("tcp://{ALIAS}:{DNS_PORT}"), "client_chain": "vpn"}],
+        },
+        {
+            "address": "127.0.0.1:0",
+            "protocol": {"type": "socks"},
+            "rules": [{"mask": "0.0.0.0/0", "action": "allow", "client_chain": "vpn"}],
+        },
+    ]))
+    .unwrap();
+    let validated = crate::config::create_server_configs(configs).unwrap();
+    let registry = crate::dns::build_dns_registry(validated.dns_groups)
+        .await
+        .unwrap();
+    let resolver = registry.get_by_name("server").unwrap();
+    let name = NetLocation::from_str("a.test", Some(80)).unwrap();
+    let addresses = resolver.resolve_location(&name).await.unwrap();
+    assert_eq!(addresses, [SocketAddr::from((DNS_ANSWER, 80))]);
+
+    let rules = validated
+        .configs
+        .into_iter()
+        .find_map(|config| match config {
+            crate::config::ResolvedConfig::Server(server) => Some(server.rules),
+            _ => None,
+        })
+        .unwrap();
+    let selector = crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector(
+        rules.into_vec(),
+        crate::vpn::testing::resolver(),
+    )
+    .unwrap();
+    echo_through(&selector, echo()).await;
     assert_eq!(server.stats.sessions.load(Ordering::SeqCst), 1);
 }
 

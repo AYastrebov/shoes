@@ -31,7 +31,6 @@ pub const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 99, 1, 1);
 pub const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 99, 1, 7);
 pub const SERVER_IP6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x99, 0, 0, 0, 0, 0, 1);
 pub const CLIENT_IP6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x99, 0, 0, 0, 0, 0, 7);
-pub const DNS_IP: Ipv4Addr = Ipv4Addr::new(10, 99, 1, 53);
 
 #[derive(Clone)]
 pub struct Options {
@@ -60,6 +59,8 @@ pub struct Options {
     pub password_again_message: &'static str,
     /// Assign an IPv6 address too.
     pub ipv6: bool,
+    /// Give [`SERVER_IP`] as the DNS server.
+    pub dns: bool,
     /// `X-CSTP-DPD` and `X-CSTP-Keepalive`, in seconds; 0 omits the header.
     pub dpd: u32,
     pub keepalive: u32,
@@ -84,6 +85,7 @@ impl Default for Options {
             ask_password_again: false,
             password_again_message: "Enter the next token",
             ipv6: false,
+            dns: true,
             dpd: 90,
             keepalive: 32400,
             link_mtu: 1434,
@@ -535,7 +537,9 @@ async fn serve(
                         "X-CSTP-Address-IP6: {CLIENT_IP6}/64\r\nX-CSTP-Netmask: {CLIENT_IP6}/64\r\n"
                     ));
                 }
-                reply.push_str(&format!("X-CSTP-DNS: {DNS_IP}\r\n"));
+                if options.dns {
+                    reply.push_str(&format!("X-CSTP-DNS: {SERVER_IP}\r\n"));
+                }
                 if options.keepalive > 0 {
                     reply.push_str(&format!("X-CSTP-Keepalive: {}\r\n", options.keepalive));
                 }

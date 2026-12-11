@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -33,6 +33,46 @@ use crate::tcp::proxy_connector::ProxyConnector;
 use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 
 pub const ECHO_PORT: u16 = 7;
+/// The far side answers DNS here: a VPN server gives its own address as the DNS server, as a
+/// router does.
+pub const DNS_PORT: u16 = 53;
+/// The far side's answer to every A question.
+pub const DNS_ANSWER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 99);
+
+/// The reply to a DNS query: [`DNS_ANSWER`] for an A question, no records for any other.
+fn dns_reply(query: &[u8]) -> Vec<u8> {
+    let mut end = 12;
+    while end < query.len() && query[end] != 0 {
+        end += 1 + query[end] as usize;
+    }
+    let question_end = end + 5;
+    let mut reply = query[..question_end].to_vec();
+    reply[2] |= 0x80;
+    reply[3] = 0x80;
+    reply[8..12].fill(0);
+    if query[end + 1..end + 3] == [0, 1] {
+        reply[6..8].copy_from_slice(&1u16.to_be_bytes());
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        reply.extend_from_slice(&DNS_ANSWER.octets());
+    } else {
+        reply[6..8].fill(0);
+    }
+    reply
+}
+
+/// An A question for `a.test`.
+pub fn dns_query() -> Vec<u8> {
+    let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    query.extend_from_slice(b"\x01a\x04test\x00\x00\x01\x00\x01");
+    query
+}
+
+/// The address in a reply to [`dns_query`].
+pub fn dns_answer(reply: &[u8]) -> Ipv4Addr {
+    assert_eq!(reply[..2], [0x12, 0x34], "the reply answers the query");
+    let at = reply.len() - 4;
+    Ipv4Addr::new(reply[at], reply[at + 1], reply[at + 2], reply[at + 3])
+}
 
 /// Known-answer vectors, computed by the reference implementations.
 pub mod kat {
@@ -226,6 +266,11 @@ pub async fn tcp_echo(stream: &mut Box<dyn AsyncStream>, payload: &[u8]) -> io::
 
 /// Exchanges a datagram with an echo service, sending again what got no answer.
 pub async fn udp_echo(stream: &mut Box<dyn AsyncMessageStream>, payload: &[u8]) {
+    assert_eq!(udp_exchange(stream, payload).await, payload);
+}
+
+/// Sends a datagram until one comes back, and returns that.
+async fn udp_exchange(stream: &mut Box<dyn AsyncMessageStream>, payload: &[u8]) -> Vec<u8> {
     for _ in 0..40 {
         std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_write_message(cx, payload))
             .await
@@ -239,11 +284,33 @@ pub async fn udp_echo(stream: &mut Box<dyn AsyncMessageStream>, payload: &[u8]) 
             std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_read_message(cx, &mut read_buf));
         if let Ok(read) = tokio::time::timeout(Duration::from_millis(250), read).await {
             read.unwrap();
-            assert_eq!(read_buf.filled(), payload);
-            return;
+            return read_buf.filled().to_vec();
         }
     }
     panic!("no reply arrived");
+}
+
+/// Asks [`dns_query`] at `target` over TCP, then over UDP, and returns both answers.
+pub async fn lookup(client: &Client, target: ResolvedLocation) -> io::Result<[Ipv4Addr; 2]> {
+    let query = dns_query();
+    let mut stream = client.connect_tcp(target.clone()).await?;
+    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&query);
+    stream.write_all(&framed).await?;
+    stream.flush().await?;
+    let reply = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut len = [0u8; 2];
+        stream.read_exact(&mut len).await?;
+        let mut reply = vec![0u8; u16::from_be_bytes(len).into()];
+        stream.read_exact(&mut reply).await?;
+        io::Result::Ok(reply)
+    })
+    .await
+    .expect("no DNS reply over TCP")?;
+    let over_tcp = dns_answer(&reply);
+    let mut datagrams = client.connect_udp(target).await?;
+    let over_udp = dns_answer(&udp_exchange(&mut datagrams, &query).await);
+    Ok([over_tcp, over_udp])
 }
 
 /// A selector built from configuration text whose one rule uses `chain`, as the server would.
@@ -321,7 +388,7 @@ pub async fn socks_proxy() -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 /// The network behind a VPN server: an interface at `addresses` echoing TCP
-/// and UDP on [`ECHO_PORT`], whose packets go to `send`.
+/// and UDP on [`ECHO_PORT`] and answering DNS on [`DNS_PORT`], whose packets go to `send`.
 pub async fn far_side(
     mut ip_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     addresses: Vec<IpCidr>,
@@ -337,29 +404,49 @@ pub async fn far_side(
         }
     });
     let mut sockets = SocketSet::new(vec![]);
-    let mut tcp: Vec<SocketHandle> = Vec::new();
-    for _ in 0..16 {
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; 256 * 1024]),
-            tcp::SocketBuffer::new(vec![0; 256 * 1024]),
+    // With what a DNS connection has sent but not yet completed.
+    let mut tcp: Vec<(SocketHandle, u16, Vec<u8>)> = Vec::new();
+    let mut udp_handles = Vec::new();
+    for (port, listeners) in [(ECHO_PORT, 16), (DNS_PORT, 2)] {
+        for _ in 0..listeners {
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 256 * 1024]),
+                tcp::SocketBuffer::new(vec![0; 256 * 1024]),
+            );
+            socket.listen(port).unwrap();
+            tcp.push((sockets.add(socket), port, Vec::new()));
+        }
+        let mut socket = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 64 * 2048]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 64 * 2048]),
         );
-        socket.listen(ECHO_PORT).unwrap();
-        tcp.push(sockets.add(socket));
+        socket.bind(port).unwrap();
+        udp_handles.push((sockets.add(socket), port));
     }
-    let mut socket = udp::Socket::new(
-        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 64 * 2048]),
-        udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 64 * 2048]),
-    );
-    socket.bind(ECHO_PORT).unwrap();
-    let udp_handle = sockets.add(socket);
     let mut scratch = vec![0u8; 64 * 1024];
 
     loop {
         let at = now();
         iface.poll(at, &mut device, &mut sockets);
-        for handle in &tcp {
+        for (handle, port, pending) in &mut tcp {
             let socket = sockets.get_mut::<tcp::Socket>(*handle);
-            while socket.can_recv() && socket.can_send() {
+            if *port == DNS_PORT {
+                while let Ok(n @ 1..) = socket.recv_slice(&mut scratch) {
+                    pending.extend_from_slice(&scratch[..n]);
+                }
+                while let [high, low, rest @ ..] = &pending[..]
+                    && let len = u16::from_be_bytes([*high, *low]) as usize
+                    && rest.len() >= len
+                {
+                    let reply = dns_reply(&rest[..len]);
+                    socket
+                        .send_slice(&(reply.len() as u16).to_be_bytes())
+                        .unwrap();
+                    socket.send_slice(&reply).unwrap();
+                    pending.drain(..2 + len);
+                }
+            }
+            while *port != DNS_PORT && socket.can_recv() && socket.can_send() {
                 let room = socket.send_capacity() - socket.send_queue();
                 let take = room.min(scratch.len());
                 let n = socket.recv_slice(&mut scratch[..take]).unwrap();
@@ -372,12 +459,20 @@ pub async fn far_side(
                 socket.close();
             }
             if socket.state() == tcp::State::Closed {
-                socket.listen(ECHO_PORT).unwrap();
+                pending.clear();
+                socket.listen(*port).unwrap();
             }
         }
-        let socket = sockets.get_mut::<udp::Socket>(udp_handle);
-        while let Ok((n, meta)) = socket.recv_slice(&mut scratch) {
-            let _ = socket.send_slice(&scratch[..n], meta.endpoint);
+        for (handle, port) in &udp_handles {
+            let socket = sockets.get_mut::<udp::Socket>(*handle);
+            while let Ok((n, meta)) = socket.recv_slice(&mut scratch) {
+                let reply = if *port == DNS_PORT {
+                    dns_reply(&scratch[..n])
+                } else {
+                    scratch[..n].to_vec()
+                };
+                let _ = socket.send_slice(&reply, meta.endpoint);
+            }
         }
         iface.poll(at, &mut device, &mut sockets);
         for ip in device.tx.borrow_mut().drain(..) {
