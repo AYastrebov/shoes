@@ -17,6 +17,7 @@ use crate::address::NetLocation;
 use crate::async_stream::AsyncStream;
 use crate::buf_reader::BufReader;
 use crate::client_proxy_chain::ClientProxyChain;
+use crate::control::flows::FlowContext;
 use crate::resolver::Resolver;
 use crate::rustls_connection_util::feed_rustls_server_connection;
 use crate::stream_reader::StreamReader;
@@ -37,6 +38,7 @@ pub struct ShadowTlsServerTarget {
     initial_hmac: ShadowTlsHmac,
     initial_xor_context: ShadowTlsXorContext,
     handshake: ShadowTlsServerTargetHandshake,
+    scope: Option<Arc<FlowContext>>,
     handler: Box<dyn TcpServerHandler>,
 }
 
@@ -58,8 +60,14 @@ impl ShadowTlsServerTarget {
             initial_hmac,
             initial_xor_context: ShadowTlsXorContext(initial_xor_context),
             handshake,
+            scope: None,
             handler,
         }
+    }
+
+    pub fn with_scope(mut self, scope: Option<Arc<FlowContext>>) -> Self {
+        self.scope = scope;
+        self
     }
 }
 
@@ -259,6 +267,7 @@ pub async fn setup_shadowtls_server_stream(
     parsed_client_hello: ParsedClientHello,
     resolver: &Arc<dyn Resolver>,
 ) -> std::io::Result<TcpServerSetupResult> {
+    crate::listener_tasks::enter_scope(target.scope.as_ref());
     // Validates ClientHello before consuming anything to allow fallback if needed.
     if let Err(e) = validate_shadowtls_client_hello(&parsed_client_hello, &target.initial_hmac) {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
