@@ -266,4 +266,16 @@ mod tests {
             Some(libc::EBADF)
         );
     }
+
+    /// The WireGuard and VPN stacks have no TUN device and wait on `-1`, which
+    /// `poll` skips. Windows' emulated `poll` once reported it as `POLLNVAL`,
+    /// so each of those stacks stopped on its first wait, a millisecond after
+    /// the WireGuard handshake initiation went out.
+    #[test]
+    fn a_negative_descriptor_is_skipped_rather_than_invalid() {
+        let (wake, receiver) = Wake::new().unwrap();
+        assert!(!receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+        wake.notify();
+        assert!(receiver.wait(-1, Some(Duration::ZERO)).unwrap());
+    }
 }
