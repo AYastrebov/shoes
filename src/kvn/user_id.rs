@@ -31,8 +31,8 @@ fn parse_uuid(mut text: &[u8]) -> Option<Vec<u8>> {
     for group in GROUPS {
         text = text.strip_prefix(b"-").unwrap_or(text);
         let (digits, rest) = text.split_at_checked(group)?;
-        for pair in digits.chunks_exact(2) {
-            uuid.push(hex(pair[0])? << 4 | hex(pair[1])?);
+        for &[high, low] in digits.as_chunks::<2>().0 {
+            uuid.push(hex(high)? << 4 | hex(low)?);
         }
         text = rest;
     }
