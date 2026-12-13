@@ -140,6 +140,9 @@ impl<'a, N: HostNetwork> Session<'a, N> {
         for route in tunnel_routes(&plan.interface, plan.carry_ipv6) {
             self.add_recorded(route, state)?;
         }
+        for route in dns_routes(&plan.interface, plan.carry_ipv6, &plan.dns, &plan.exclude) {
+            self.add_recorded(route, state)?;
+        }
 
         if !plan.dns.is_empty() {
             self.apply_dns(&plan.interface, &plan.dns, state)?;
@@ -374,6 +377,42 @@ fn tunnel_routes(interface: &str, carry_ipv6: bool) -> Vec<Route> {
     ]
 }
 
+/// A host route through the tunnel for each resolver the session advertises.
+///
+/// The half-defaults alone lose to any more specific route, and a resolver in
+/// private space can be on the physical network too: KVN advertises 10.0.0.1
+/// for a server's own DNS, which is also the gateway of many a 10.0.0.0/24
+/// home network. Its connected route would win, and every query would go to
+/// that gateway in plain text, outside the tunnel. A host route wins over any
+/// prefix, whatever the metrics.
+///
+/// None for an excluded address, which must stay outside the tunnel, nor for
+/// one that cannot leave the host or is no single host: loopback, unspecified
+/// and multicast. A v6 resolver gets a reject where the session drops v6, as
+/// the v6 halves do.
+fn dns_routes(interface: &str, carry_ipv6: bool, dns: &[IpAddr], exclude: &[IpAddr]) -> Vec<Route> {
+    let mut routes: Vec<Route> = Vec::new();
+    for &address in dns {
+        if exclude.contains(&address)
+            || address.is_loopback()
+            || address.is_unspecified()
+            || address.is_multicast()
+        {
+            continue;
+        }
+        let via = if address.is_ipv4() || carry_ipv6 {
+            Via::Interface(interface.to_string())
+        } else {
+            Via::Reject
+        };
+        let route = Route::host(address, via);
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+    routes
+}
+
 /// The device's IPv6 address, where v6 is carried. See [`TUNNEL_IPV6`].
 fn tunnel_address(interface: &str) -> InterfaceAddress {
     InterfaceAddress {
@@ -466,7 +505,8 @@ mod tests {
                 Step::AddRoute(Route::net(ip("0.0.0.0"), 1, via.clone())),
                 Step::AddRoute(Route::net(ip("128.0.0.0"), 1, via.clone())),
                 Step::AddRoute(Route::net(ip("::"), 1, via.clone())),
-                Step::AddRoute(Route::net(ip("8000::"), 1, via)),
+                Step::AddRoute(Route::net(ip("8000::"), 1, via.clone())),
+                Step::AddRoute(Route::host(ip("10.0.0.1"), via)),
                 Step::PrimaryService("utun4".into()),
                 Step::ReadDns("primary".into()),
                 Step::WriteDns("primary".into(), vec![ip("10.0.0.1")]),
@@ -505,7 +545,7 @@ mod tests {
             Some(&&Step::DeleteAddress(ula())),
             "the address comes off after every route: {undo:#?}"
         );
-        assert_eq!(undo.len(), 6, "five routes and one address");
+        assert_eq!(undo.len(), 7, "six routes and one address");
     }
 
     /// The address step sits between the exclusions and the tunnel routes, so
@@ -531,6 +571,89 @@ mod tests {
             !net.steps().iter().any(|s| matches!(s, Step::WriteDns(..))),
             "DNS is never reached"
         );
+    }
+
+    /// A resolver the session advertises gets a host route through the
+    /// tunnel, so a home network that holds the same address cannot take its
+    /// queries: 10.0.0.1 is many a gateway, and its connected /24 beats the
+    /// half-defaults.
+    #[test]
+    fn an_advertised_resolver_is_routed_through_the_tunnel() {
+        let routes = dns_routes(
+            "utun4",
+            false,
+            &[ip("10.0.0.1"), ip("10.0.0.1"), ip("1.1.1.1")],
+            &[],
+        );
+        let via = Via::Interface("utun4".into());
+        assert_eq!(
+            routes,
+            vec![
+                Route::host(ip("10.0.0.1"), via.clone()),
+                Route::host(ip("1.1.1.1"), via),
+            ],
+            "one route per address, duplicates once"
+        );
+    }
+
+    /// The proxy's own address stays outside the tunnel even when it is also
+    /// the resolver, or its packets would enter the tunnel carrying them. And
+    /// an address that is no single remote host gets no route at all.
+    #[test]
+    fn an_excluded_or_local_resolver_gets_no_tunnel_route() {
+        let routes = dns_routes(
+            "utun4",
+            true,
+            &[
+                ip("203.0.113.7"),
+                ip("127.0.0.1"),
+                ip("::1"),
+                ip("0.0.0.0"),
+                ip("224.0.0.251"),
+            ],
+            &[ip("203.0.113.7")],
+        );
+        assert!(routes.is_empty(), "got {routes:#?}");
+    }
+
+    /// A v6 resolver follows the v6 halves: through the device where v6 is
+    /// carried, rejected where it is dropped.
+    #[test]
+    fn a_v6_resolver_is_rejected_where_v6_is_dropped() {
+        assert_eq!(
+            dns_routes("utun4", false, &[ip("2606:4700:4700::1111")], &[]),
+            vec![Route::host(ip("2606:4700:4700::1111"), Via::Reject)]
+        );
+        assert_eq!(
+            dns_routes("utun4", true, &[ip("2606:4700:4700::1111")], &[]),
+            vec![Route::host(
+                ip("2606:4700:4700::1111"),
+                Via::Interface("utun4".into())
+            )]
+        );
+    }
+
+    /// A gateway change re-points the exclusions and nothing else: the
+    /// resolver's route goes via the device, which did not move.
+    #[test]
+    fn reapply_keeps_the_resolvers_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = Recorder::new().with_gateway(Some(ip("192.168.1.1")));
+        let session = Session::new(&net, session_path(&dir));
+        let mut state = session.apply(&plan()).unwrap();
+        net.set_gateway(Some(ip("192.168.2.1")));
+
+        session
+            .reapply(&mut state, &[ip("203.0.113.7")], &[ip("10.0.0.1")])
+            .unwrap();
+
+        let resolver = Route::host(ip("10.0.0.1"), Via::Interface("utun4".into()));
+        assert!(
+            !net.steps().contains(&Step::DeleteRoute(resolver.clone())),
+            "{:#?}",
+            net.steps()
+        );
+        assert!(state.routes.contains(&resolver), "{:#?}", state.routes);
     }
 
     fn session_path(dir: &tempfile::TempDir) -> PathBuf {
@@ -572,6 +695,9 @@ mod tests {
                 )),
                 Step::AddRoute(Route::net(ip("::"), 1, Via::Reject)),
                 Step::AddRoute(Route::net(ip("8000::"), 1, Via::Reject)),
+                // The advertised resolver, pinned to the tunnel before the
+                // host is pointed at it.
+                Step::AddRoute(Route::host(ip("10.0.0.1"), Via::Interface("utun4".into()))),
                 Step::PrimaryService("utun4".into()),
                 Step::ReadDns("primary".into()),
                 Step::WriteDns("primary".into(), vec![ip("10.0.0.1")]),
@@ -648,20 +774,18 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(deleted.len(), 5, "every added route comes back off");
+        assert_eq!(deleted.len(), 6, "every added route comes back off");
 
-        // Reverse order: the v6 rejects went on last so they come off first,
-        // and the exclusion that went on before anything else comes off last.
+        // Reverse order: the resolver's route went on last so it comes off
+        // first, and the exclusion that went on before anything else comes
+        // off last.
         assert_eq!(
             deleted[0].destination,
-            Destination::Net {
-                addr: ip("8000::"),
-                prefix: 1
-            },
+            Destination::Host(ip("10.0.0.1")),
             "the last route added is the first removed"
         );
         assert_eq!(
-            deleted[4].destination,
+            deleted[5].destination,
             Destination::Host(ip("203.0.113.7")),
             "and the first added is the last removed"
         );
@@ -815,7 +939,7 @@ mod tests {
 
         let on_disk = AppliedState::load(&path).unwrap().expect("still there");
         assert_eq!(on_disk, state);
-        assert_eq!(on_disk.routes.len(), 5);
+        assert_eq!(on_disk.routes.len(), 6);
         assert_eq!(
             on_disk.dns.as_ref().map(|d| d.service.as_str()),
             Some("primary")
