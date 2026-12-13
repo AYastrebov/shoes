@@ -31,7 +31,13 @@ mod ios;
 #[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 mod session;
 
-#[cfg(all(test, unix))]
+// It reads configs through load_config_str, which exists only where KVN builds
+// the engine: on Android and iOS, or with `ffi`.
+#[cfg(all(
+    test,
+    unix,
+    any(target_os = "android", target_os = "ios", feature = "ffi")
+))]
 mod config_tests;
 #[cfg(all(test, unix))]
 mod refusal_tests;
