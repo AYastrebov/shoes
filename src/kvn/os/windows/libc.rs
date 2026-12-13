@@ -116,6 +116,12 @@ pub(crate) unsafe fn writev(fd: RawFd, parts: *const iovec, count: c_int) -> isi
 }
 
 /// Waits until a file is readable, which is all that it can wait for.
+///
+/// A negative descriptor is skipped, as POSIX has it: its `revents` is 0, and
+/// it neither counts as ready nor ends the wait. Callers rely on that -- the
+/// WireGuard and VPN stacks have no TUN device and wait on `-1` beside their
+/// wake -- and reporting it as `POLLNVAL` stopped each of those stacks on its
+/// first wait.
 pub(crate) unsafe fn poll(fds: *mut pollfd, count: nfds_t, timeout: c_int) -> c_int {
     let fds = unsafe { slice::from_raw_parts_mut(fds, count as usize) };
     let timeout = u64::try_from(timeout).ok().map(Duration::from_millis);
@@ -126,6 +132,7 @@ pub(crate) unsafe fn poll(fds: *mut pollfd, count: nfds_t, timeout: c_int) -> c_
         let mut ready = 0;
         for (entry, file) in fds.iter_mut().zip(&files) {
             entry.revents = match file {
+                None if entry.fd < 0 => 0,
                 None => POLLNVAL,
                 Some(file) if file.is_readable() => POLLIN,
                 Some(_) => 0,
