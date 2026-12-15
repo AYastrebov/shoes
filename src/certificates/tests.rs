@@ -246,22 +246,70 @@ fn source_errors_identify_schema_fields_names_and_files() {
         "{error}"
     );
 
-    let mut params = rcgen::CertificateParams::new(vec!["proxy.test".into()]).unwrap();
-    params.not_before = rcgen::date_time_ymd(2020, 1, 1);
-    params.not_after = rcgen::date_time_ymd(2021, 1, 1);
-    let expired = params.self_signed(&cert.signing_key).unwrap();
-    std::fs::write(&cert_path, expired.pem()).unwrap();
-    std::fs::write(&key_path, cert.signing_key.serialize_pem()).unwrap();
+    std::fs::write(&key_path, certificate().signing_key.serialize_pem()).unwrap();
     let error = Source::new("@files-3".into(), spec)
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("not currently valid")
+        error.contains("mismatched")
             && error.contains(cert_path.to_str().unwrap())
             && error.contains(key_path.to_str().unwrap()),
         "{error}"
     );
     assert!(!error.contains("PRIVATE KEY"));
+}
+
+#[test]
+fn files_outside_their_validity_period_are_accepted_but_not_served() {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let pair = |from, to| {
+        let mut params = rcgen::CertificateParams::new(vec!["proxy.test".into()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(from, 1, 1);
+        params.not_after = rcgen::date_time_ymd(to, 1, 1);
+        params.self_signed(&key).unwrap().pem()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cert_path = dir.path().join("cert.pem");
+    let key_path = dir.path().join("key.pem");
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    for (from, to) in [(2020, 2021), (2400, 2401)] {
+        std::fs::write(&cert_path, pair(from, to)).unwrap();
+        let logs = crate::logging::test_capture::Capture::new();
+        let source = file_source(dir.path());
+        let logs = logs.finish();
+        assert!(
+            logs.contains("test")
+                && logs.contains("not currently valid")
+                && logs.contains(cert_path.to_str().unwrap())
+                && logs.contains(key_path.to_str().unwrap()),
+            "{logs}"
+        );
+        assert!(!logs.contains("PRIVATE KEY"));
+        assert!(source.current().is_none());
+        let error = source.refresh_files().unwrap_err().to_string();
+        assert!(
+            error.contains("not currently valid") && error.contains(cert_path.to_str().unwrap()),
+            "{error}"
+        );
+        assert!(source.current().is_none());
+
+        std::fs::write(&cert_path, pair(2020, 2400)).unwrap();
+        assert!(source.refresh_files().unwrap());
+        let served = source.current().unwrap();
+        // A pair that is out of date never replaces one that can be served.
+        std::fs::write(&cert_path, pair(from, to)).unwrap();
+        assert!(source.refresh_files().is_err());
+        assert!(Arc::ptr_eq(&source.current().unwrap(), &served));
+    }
+
+    // The period excuses nothing else.
+    std::fs::write(&key_path, certificate().signing_key.serialize_pem()).unwrap();
+    let spec = Spec::Files {
+        cert: Input::File(cert_path),
+        key: Input::File(key_path),
+    };
+    let error = Source::new("test".into(), spec).unwrap_err().to_string();
+    assert!(error.contains("mismatched"), "{error}");
 }
 
 #[tokio::test]

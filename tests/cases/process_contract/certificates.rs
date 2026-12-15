@@ -210,6 +210,132 @@ async fn rotation_roundtrip(named: bool, no_reload: bool) {
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn expired_files_fail_only_their_own_handshakes_until_renewed() {
+    timeout(Duration::from_secs(40), async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        let cert_path = directory.path().join("cert.pem");
+        let key_path = directory.path().join("key.pem");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let certificate = |until| {
+            let mut params = rcgen::CertificateParams::new(vec!["proxy.test".into()]).unwrap();
+            params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+            params.not_after = rcgen::date_time_ymd(until, 1, 1);
+            params.self_signed(&key).unwrap()
+        };
+        let renewed = certificate(2400);
+        std::fs::write(&cert_path, certificate(2021).pem()).unwrap();
+        std::fs::write(&key_path, key.serialize_pem()).unwrap();
+        let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("127.0.0.1", 0)
+            .await
+            .unwrap();
+        let target = json!({"type": "forward", "target": echo.local_addr().to_string()});
+        let (reservations, addresses): (Vec<_>, Vec<_>) = (0..3).map(|_| reserve_address()).unzip();
+        let [tls, plain, added] = addresses[..] else {
+            unreachable!()
+        };
+        let quic = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut config = json!([
+            {"certificate_source": "shared", "type": "files", "cert": cert_path, "key": key_path},
+            {"address": tls.to_string(), "protocol": {"type": "tls", "tls_targets": {"proxy.test": {
+                "certificate_source": "shared", "protocol": target}}}},
+            {"address": quic.to_string(), "transport": "quic", "protocol": target,
+                "quic_settings": {"cert": cert_path, "key": key_path, "num_endpoints": 1}},
+            {"address": plain.to_string(), "protocol": target}
+        ]);
+        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        let check = Command::new(env!("CARGO_BIN_EXE_shoes"))
+            .args(["check", "-t", "1"])
+            .arg(&path)
+            .env_remove("RUST_LOG")
+            .output()
+            .unwrap();
+        let output = [check.stdout, check.stderr].concat();
+        let output = String::from_utf8_lossy(&output);
+        assert!(check.status.success(), "{output}");
+        assert!(
+            output.contains("certificate is not currently valid"),
+            "{output}"
+        );
+
+        drop(reservations);
+        let mut child = Process::start(&path, &[]);
+        child.wait_for("Servers ready").await;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(renewed.der().clone()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let connect_tls = async || {
+            let stream = TcpStream::connect(tls).await?;
+            connector
+                .connect("proxy.test".try_into().unwrap(), stream)
+                .await
+        };
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(
+            quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap(),
+        );
+        let roundtrip = async |address| {
+            let mut stream = TcpStream::connect(address).await.unwrap();
+            stream.write_all(b"plain").await.unwrap();
+            let mut bytes = [0; 5];
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"plain");
+        };
+        roundtrip(plain).await;
+        // The server ends the handshake, rather than present one that the client refuses.
+        let error = connect_tls().await.unwrap_err().to_string();
+        assert!(!error.contains("certificate"), "{error}");
+        endpoint
+            .connect(quic, "proxy.test")
+            .unwrap()
+            .await
+            .unwrap_err();
+
+        // It stands in the way of no other change.
+        config
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"address": added.to_string(), "protocol": target}));
+        std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
+        child.signal(libc::SIGHUP);
+        child.wait_for("Servers ready").await;
+        roundtrip(added).await;
+        roundtrip(plain).await;
+        connect_tls().await.unwrap_err();
+
+        std::fs::write(&cert_path, renewed.pem()).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while connect_tls().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while endpoint.connect(quic, "proxy.test").unwrap().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_no_reload(&mut child, Duration::from_millis(1500), "renewal").await;
+        child.signal(libc::SIGTERM);
+        assert!(child.exit().await.success());
+    })
+    .await
+    .unwrap();
+}
+
 async fn assert_no_reload(child: &mut Process, duration: Duration, phase: &str) {
     assert!(
         timeout(duration, async {

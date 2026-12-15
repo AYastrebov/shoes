@@ -48,17 +48,20 @@ and never include private material. An expired source fails new handshakes
 rather than serving a substitute certificate. Existing connections continue
 uninterrupted.
 
-Initial file-source loading (including legacy paths) rejects expired or not-yet-valid
-chains, malformed or misordered chains, and PEM files larger than 1 MiB. A rejected
+Initial file-source loading (including legacy paths) rejects malformed or misordered
+chains, key mismatches, and PEM files larger than 1 MiB. Expired and not-yet-valid
+chains are accepted: as with an ACME source before issuance, handshakes that need one
+fail until it is replaced or becomes valid, and everything else starts and reloads as
+usual. Each is reported as an error, by `shoes check` too, which still succeeds. A rejected
 configuration reload leaves the current listeners running and watches the candidate's
 file paths so repairing the pair retries the reload. After activation, identity-only
 changes use live rotation, not a full reload.
 
 **Upgrade warning:** These checks also apply to existing `cert`/`key` file paths
 and file-backed named PEMs, even without a configuration change. Previously accepted
-expired or not-yet-valid certificates and misordered bundles now reject at startup;
-running file sources stop serving at expiry, including when clients disable
-verification or pin a fingerprint. Renew expired certificates, put bundles in
+misordered bundles now reject at startup. File sources serve no expired or
+not-yet-valid certificate, including when clients disable verification or pin a
+fingerprint. Renew expired certificates, put bundles in
 leaf-to-issuer order, remove expired cross-signs and certificates outside that chain,
 and synchronize the system clock before starting shoes. Child-to-issuer signatures
 must use algorithms supported by the TLS provider: no SHA-1, and RSA issuer keys
