@@ -163,8 +163,42 @@ fn read_text(path: &Path) -> io::Result<String> {
     Ok(text)
 }
 
+fn not_current() -> io::Error {
+    invalid("certificate is not currently valid")
+}
+
+fn pair_error(cert: &Input, key: &Input, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "certificate {} and private key {}: {error}",
+            cert.location(),
+            key.location()
+        ),
+    )
+}
+
+/// The pair may be outside its validity period.
+fn read_pair(cert: &Input, key: &Input) -> io::Result<Material> {
+    Material::parse_at_any_time(&cert.read("certificate")?, &key.read("private key")?, &[])
+        .map_err(|error| pair_error(cert, key, error))
+}
+
 impl Material {
     fn parse(cert: &str, key: &str, domains: &[String]) -> io::Result<Self> {
+        let material = Self::parse_at_any_time(cert, key, domains)?;
+        if !material.is_current() {
+            return Err(not_current());
+        }
+        Ok(material)
+    }
+
+    fn is_current(&self) -> bool {
+        (self.not_before..self.not_after).contains(&now())
+    }
+
+    /// Checks all but the validity period, the one thing that changes with time alone.
+    fn parse_at_any_time(cert: &str, key: &str, domains: &[String]) -> io::Result<Self> {
         let certs = rustls::pki_types::CertificateDer::pem_slice_iter(cert.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| invalid("invalid certificate PEM"))?;
@@ -221,9 +255,6 @@ impl Material {
                     return Err(invalid("certificate does not cover every configured ACME domain"));
                 }
             }
-        }
-        if now() < not_before || now() >= not_after {
-            return Err(invalid("certificate is not currently valid"));
         }
         let private_key = rustls::pki_types::PrivateKeyDer::from_pem_slice(key.as_bytes())
             .map_err(|_| invalid("invalid private key PEM"))?;
@@ -298,32 +329,36 @@ impl Source {
             material: RwLock::new(None),
             challenges: RwLock::new(Vec::new()),
         });
-        if matches!(source.spec, Spec::Files { .. }) {
-            source.refresh_files().map_err(|error| {
+        if let Spec::Files { cert, key } = &source.spec {
+            let material = read_pair(cert, key).map_err(|error| {
                 io::Error::new(
                     error.kind(),
                     format!("certificate source {}: {error}", source.name),
                 )
             })?;
+            // As with ACME before issuance, and with a certificate that expires in use,
+            // only the handshakes that need this one fail.
+            if material.is_current() {
+                source.publish(material);
+            } else {
+                log::error!(
+                    "Certificate source {}: {}; normal handshakes will fail until it is replaced or becomes valid",
+                    source.name,
+                    pair_error(cert, key, not_current())
+                );
+            }
         }
         Ok(source)
     }
 
     fn refresh_files(&self) -> io::Result<bool> {
-        let Spec::Files { cert, key, .. } = &self.spec else {
+        let Spec::Files { cert, key } = &self.spec else {
             return Ok(false);
         };
-        let material = Material::parse(&cert.read("certificate")?, &key.read("private key")?, &[])
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "certificate {} and private key {}: {error}",
-                        cert.location(),
-                        key.location()
-                    ),
-                )
-            })?;
+        let material = read_pair(cert, key)?;
+        if !material.is_current() {
+            return Err(pair_error(cert, key, not_current()));
+        }
         Ok(self.publish(material))
     }
 
@@ -342,14 +377,12 @@ impl Source {
     fn current(&self) -> Option<Arc<CertifiedKey>> {
         let material = self.material.read();
         let material = material.as_ref()?;
-        (now() >= material.not_before && now() < material.not_after).then(|| material.key.clone())
+        material.is_current().then(|| material.key.clone())
     }
 
     pub(crate) fn snapshot(&self, base: &rustls::ServerConfig) -> Arc<rustls::ServerConfig> {
         let current = self.material.read();
-        let current = current
-            .as_ref()
-            .filter(|material| now() >= material.not_before && now() < material.not_after);
+        let current = current.as_ref().filter(|material| material.is_current());
         let mut config = base.clone();
         config.cert_resolver = Arc::new(FixedCertificate(
             current.map(|material| material.key.clone()),
