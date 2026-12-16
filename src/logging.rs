@@ -7,16 +7,45 @@
 use std::cell::Cell;
 use std::io::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod file;
 pub use file::{FILE_LOG_FLUSH_TIMEOUT, FileLogStats, FileLogWriter};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-static DEFAULT_LEVEL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LEVELS: Levels = Levels::new();
 
-pub fn default_level() -> LevelFilter {
-    let value = DEFAULT_LEVEL.load(std::sync::atomic::Ordering::Relaxed);
+/// The level of targets that no directive names, which can change while running,
+/// and the highest level of those named.
+struct Levels {
+    default: AtomicUsize,
+    named: AtomicUsize,
+    change: parking_lot::Mutex<()>,
+}
+
+impl Levels {
+    const fn new() -> Self {
+        Self {
+            default: AtomicUsize::new(LevelFilter::Off as usize),
+            named: AtomicUsize::new(LevelFilter::Off as usize),
+            change: parking_lot::Mutex::new(()),
+        }
+    }
+
+    fn set(&self, default: LevelFilter, named: LevelFilter) {
+        self.named.store(named as usize, Ordering::Relaxed);
+        self.default.store(default as usize, Ordering::Relaxed);
+    }
+
+    /// The level below which no record can match.
+    fn max(&self) -> LevelFilter {
+        let [default, named] = [&self.default, &self.named].map(|v| v.load(Ordering::Relaxed));
+        level_filter(default.max(named))
+    }
+}
+
+fn level_filter(value: usize) -> LevelFilter {
     [
         LevelFilter::Off,
         LevelFilter::Error,
@@ -25,7 +54,17 @@ pub fn default_level() -> LevelFilter {
         LevelFilter::Debug,
         LevelFilter::Trace,
     ][value]
-        .min(log::STATIC_MAX_LEVEL)
+}
+
+pub fn default_level() -> LevelFilter {
+    level_filter(LEVELS.default.load(Ordering::Relaxed)).min(log::STATIC_MAX_LEVEL)
+}
+
+/// Changes the level of targets that no directive names, until the process ends.
+pub fn set_default_level(level: LevelFilter) {
+    let _change = LEVELS.change.lock();
+    LEVELS.default.store(level as usize, Ordering::Relaxed);
+    log::set_max_level(LEVELS.max());
 }
 
 /// Receives pre-formatted log lines. Implementations handle one output destination.
@@ -118,17 +157,32 @@ pub struct MultiLogger {
     writers: Vec<Box<dyn LogWriter>>,
     /// Sorted by name length ascending; walked in reverse for longest-prefix match.
     directives: Vec<Directive>,
+    levels: &'static Levels,
 }
 
 impl MultiLogger {
     fn matches(&self, level: Level, target: &str) -> bool {
-        for directive in self.directives.iter().rev() {
-            match &directive.name {
-                Some(name) if !target.starts_with(name.as_str()) => continue,
-                _ => return level <= directive.level,
-            }
+        let named = self.directives.iter().rev().find(|directive| {
+            let name = directive.name.as_ref();
+            name.is_some_and(|name| target.starts_with(name.as_str()))
+        });
+        match named {
+            Some(directive) => level <= directive.level,
+            None => level as usize <= self.levels.default.load(Ordering::Relaxed),
         }
-        false
+    }
+
+    fn new(
+        writers: Vec<Box<dyn LogWriter>>,
+        mut directives: Vec<Directive>,
+        levels: &'static Levels,
+    ) -> Self {
+        directives.sort_by_key(|d| d.name.as_ref().map_or(0, |n| n.len()));
+        Self {
+            writers,
+            directives,
+            levels,
+        }
     }
 }
 
@@ -182,27 +236,24 @@ impl Log for MultiLogger {
 /// maximum level across all directives so records reach our `log()` method.
 pub fn init_multi_logger(
     writers: Vec<Box<dyn LogWriter>>,
-    mut directives: Vec<Directive>,
+    directives: Vec<Directive>,
 ) -> Result<(), log::SetLoggerError> {
-    let default_level = directives
-        .iter()
-        .rev()
-        .find(|directive| directive.name.is_none())
-        .map_or(LevelFilter::Off, |directive| directive.level);
-    directives.sort_by_key(|d| d.name.as_ref().map_or(0, |n| n.len()));
-    let max_level = directives
-        .iter()
-        .map(|d| d.level)
-        .max()
-        .unwrap_or(LevelFilter::Off);
-    let logger = MultiLogger {
-        writers,
-        directives,
-    };
+    let (default, named) = split_levels(&directives);
+    let logger = MultiLogger::new(writers, directives, &LEVELS);
     log::set_boxed_logger(Box::new(logger))?;
-    DEFAULT_LEVEL.store(default_level as usize, std::sync::atomic::Ordering::Relaxed);
-    log::set_max_level(max_level);
+    LEVELS.set(default, named);
+    log::set_max_level(LEVELS.max());
     Ok(())
+}
+
+/// The default level, and the highest of the named targets.
+fn split_levels(directives: &[Directive]) -> (LevelFilter, LevelFilter) {
+    let (named, unnamed): (Vec<_>, Vec<_>) = directives.iter().partition(|d| d.name.is_some());
+    let named = named.iter().map(|directive| directive.level).max();
+    (
+        unnamed.last().map_or(LevelFilter::Off, |last| last.level),
+        named.unwrap_or(LevelFilter::Off),
+    )
 }
 
 /// Parses a level string (case-insensitive). Returns `None` for unrecognized values.
@@ -363,12 +414,48 @@ mod tests {
     }
 
     /// Builds a MultiLogger (no writers) from directives for testing matches().
-    fn logger_from(mut directives: Vec<Directive>) -> MultiLogger {
-        directives.sort_by_key(|d| d.name.as_ref().map_or(0, |n| n.len()));
-        MultiLogger {
-            writers: vec![],
-            directives,
-        }
+    fn logger_from(directives: Vec<Directive>) -> MultiLogger {
+        let levels: &'static Levels = Box::leak(Box::new(Levels::new()));
+        let (default, named) = split_levels(&directives);
+        levels.set(default, named);
+        MultiLogger::new(vec![], directives, levels)
+    }
+
+    #[test]
+    fn the_default_level_changes_for_unnamed_targets_only() {
+        let logger = logger_from(parse_directives("error,quinn=warn,shoes::tcp=off"));
+        let set = |level: LevelFilter| {
+            let levels = logger.levels;
+            levels.default.store(level as usize, Ordering::Relaxed);
+            levels.max()
+        };
+        assert_eq!(logger.levels.max(), LevelFilter::Warn);
+        assert!(!logger.matches(Level::Info, "shoes::certificates"));
+
+        assert_eq!(set(LevelFilter::Info), LevelFilter::Info);
+        assert!(logger.matches(Level::Info, "shoes::certificates"));
+        assert!(!logger.matches(Level::Debug, "shoes::certificates"));
+        assert!(logger.matches(Level::Warn, "quinn::connection"));
+        assert!(!logger.matches(Level::Info, "quinn::connection"));
+        assert!(!logger.matches(Level::Error, "shoes::tcp"));
+
+        // The most that a named target needs still comes through.
+        assert_eq!(set(LevelFilter::Off), LevelFilter::Warn);
+        assert!(!logger.matches(Level::Error, "shoes::certificates"));
+        assert!(logger.matches(Level::Warn, "quinn::connection"));
+    }
+
+    #[test]
+    fn the_last_unnamed_directive_is_the_default() {
+        let directives = parse_directives("info,shoes=debug,warn");
+        assert_eq!(
+            split_levels(&directives),
+            (LevelFilter::Warn, LevelFilter::Debug)
+        );
+        assert_eq!(
+            split_levels(&parse_directives("shoes=info")),
+            (LevelFilter::Off, LevelFilter::Info)
+        );
     }
 
     #[test]
