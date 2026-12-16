@@ -48,6 +48,12 @@ impl crate::logging::LogWriter for Writer {
     fn flush(&self) {}
 }
 
+/// The level of this name, if the build has its records.
+pub fn parse_level(name: &str) -> Option<log::LevelFilter> {
+    log::LevelFilter::iter()
+        .find(|level| level_name(*level) == name && *level <= log::STATIC_MAX_LEVEL)
+}
+
 pub fn level_name(level: log::LevelFilter) -> &'static str {
     match level {
         log::LevelFilter::Off => "silent",

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The controller's `PATCH /configs` changes the log level while shoes runs, without ending connections: `{"log-level": "info"}`. See [API behavior](https://shoes-rs.github.io/routing/clash-controller/#api-behavior).
 - An expired or not-yet-valid certificate file no longer makes the configuration invalid. Only handshakes that need it fail, until it is replaced or becomes valid; startup, `shoes check` and reloads go on, and report it as an error. Other listeners used to stay down with it after a restart, and no reload was accepted. Missing files, malformed chains and mismatched keys are still rejected. See [certificate sources](https://shoes-rs.github.io/security/certificates/).
 - The controller's `DELETE /inbounds/NAME/connections` ends everything that a listener has accepted: tunnels such as AnyTLS's too, in which clients could open further connections, and those draining after a reload. `DELETE /inbounds/NAME/scopes/SCOPE/connections` does so for one of its TLS, REALITY, ShadowTLS or WebSocket targets. See [API behavior](https://shoes-rs.github.io/routing/clash-controller/#api-behavior).
 - The controller's `/connections` reports `shoesPeerTotals`: the traffic and the last handshake of each peer of a WireGuard server. See [connections](https://shoes-rs.github.io/routing/clash-controller/).

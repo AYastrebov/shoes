@@ -1629,6 +1629,79 @@ async fn failed_save_keeps_routing_and_streams_real_logs_in_both_formats() {
 }
 
 #[tokio::test]
+async fn the_log_level_changes_without_ending_connections() {
+    let mut fixture = Fixture::new().await;
+    let cert_path = fixture.directory.path().join("cert.pem");
+    let key_path = fixture.directory.path().join("key.pem");
+    let key = rcgen::KeyPair::generate().unwrap();
+    // Each one is another certificate, for the same key.
+    let rotate = || {
+        let params = rcgen::CertificateParams::new(vec!["proxy.test".into()]).unwrap();
+        std::fs::write(&cert_path, params.self_signed(&key).unwrap().pem()).unwrap();
+    };
+    rotate();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    fixture.config.as_array_mut().unwrap().push(json!({
+        "certificate_source": "files", "type": "files", "cert": cert_path, "key": key_path,
+    }));
+    let mut process = fixture.start().await;
+    let mut open = flow(fixture.entry, b'E').await;
+    let mut logs = websocket_path(fixture.api, "/logs?level=info").await;
+    let level = async || {
+        let (status, configs) = api(fixture.api, "GET", "/configs", Value::Null).await;
+        assert_eq!(status, 200);
+        configs["log-level"].clone()
+    };
+    let change = async |body| api(fixture.api, "PATCH", "/configs", body).await;
+    assert_eq!(level().await, "error");
+    for refused in [
+        Value::Null,
+        json!({}),
+        json!({"log-level": "verbose"}),
+        json!({"log-level": 1}),
+        json!({"mode": "global"}),
+        json!({"log-level": "info", "mode": "global"}),
+    ] {
+        let (status, body) = change(refused).await;
+        assert_eq!(status, 400, "{body}");
+    }
+    assert_eq!(level().await, "error");
+    assert_eq!(api(fixture.api, "PUT", "/configs", json!({})).await.0, 501);
+
+    rotate();
+    assert!(
+        timeout(Duration::from_millis(1500), logs.next())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        change(json!({"log-level": "info"})).await,
+        (204, Value::Null)
+    );
+    assert_eq!(level().await, "info");
+    rotate();
+    let event = frame(&mut logs).await;
+    assert_eq!(event["type"], "info");
+    assert_eq!(event["payload"], "Certificate source files rotated");
+    process.wait_for("Certificate source files rotated").await;
+    check_flow(&mut open, b'E').await;
+
+    assert_eq!(
+        change(json!({"log-level": "silent"})).await,
+        (204, Value::Null)
+    );
+    assert_eq!(level().await, "silent");
+    rotate();
+    assert!(
+        timeout(Duration::from_millis(1500), logs.next())
+            .await
+            .is_err()
+    );
+    check_flow(&mut open, b'E').await;
+    fixture.stop(&mut process).await;
+}
+
+#[tokio::test]
 async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream() {
     let echo = shoes_test_support::test_servers::start_tcp_stream_echo_server("0.0.0.0", 0)
         .await
