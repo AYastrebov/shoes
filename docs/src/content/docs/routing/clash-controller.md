@@ -206,9 +206,9 @@ and writes are limited to 1 MiB; remove obsolete entries only while shoes is sto
 
 ## API behavior
 
-Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,
-selector PUTs, node/group `/delay`, read-only `/rules`, `/connections` snapshots
-and DELETE cancellation, `DELETE /inbounds/NAME/connections`,
+Supported endpoints: `/version`, `/configs`, `PATCH /configs` for the log level,
+`/proxies`, `/group`, selector PUTs, node/group `/delay`, read-only `/rules`,
+`/connections` snapshots and DELETE cancellation, `DELETE /inbounds/NAME/connections`,
 `DELETE /inbounds/NAME/scopes/SCOPE/connections`, plus WebSocket/NDJSON `/traffic`,
 `/memory`, and `/logs`.
 Provider collections return `{"providers":{}}`. Traffic counters measure outbound
@@ -217,6 +217,13 @@ DNS/carrier traffic, and unauthenticated camouflage/fallback forwarding are excl
 synthetic fake-DNS answers and ICMP are not represented as connections.
 Connection speeds are derived by the dashboard from successive byte counters.
 Process/GeoIP data is not fabricated.
+
+`PATCH /configs` with `{"log-level": "info"}` changes what shoes logs, in its output
+and in `/logs`, and answers 204. Connections and listeners are unaffected. Levels are
+`silent`, `error`, `warning`, `info`, `debug` and `trace`; release builds have no
+`debug` or `trace` messages, and answer 400 to those as to any other key or value.
+Targets that `RUST_LOG` names, as in `RUST_LOG=error,quinn=warn`, keep their level. The
+change lasts until shoes exits, also across reloads; `RUST_LOG` sets the level it starts with.
 
 Each `/connections` snapshot, over HTTP and WebSocket, also carries
 `shoesScopeTotals`: cumulative `upload` and `download` bytes for each `inbound`

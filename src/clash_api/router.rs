@@ -208,6 +208,26 @@ async fn route(
             StatusCode::OK,
             &json!({"mode":"rule","mode-list":["rule"],"log-level":crate::control::logs::level_name(crate::logging::default_level())}),
         ),
+        (&Method::PATCH, ["configs"]) => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields, rename_all = "kebab-case")]
+            struct Changes {
+                log_level: String,
+            }
+            let Ok(changes) = serde_json::from_slice::<Changes>(body) else {
+                return error(StatusCode::BAD_REQUEST, "only log-level can be changed");
+            };
+            match crate::control::logs::parse_level(&changes.log_level) {
+                Some(level) => {
+                    crate::logging::set_default_level(level);
+                    no_content()
+                }
+                None => error(
+                    StatusCode::BAD_REQUEST,
+                    "log-level is unknown or not in this build",
+                ),
+            }
+        }
         (&Method::GET, ["proxies"]) => super::json(StatusCode::OK, &dto::proxies(&generation)),
         (&Method::GET, ["group"]) => super::json(StatusCode::OK, &dto::groups(&generation)),
         (&Method::GET, [kind, name]) if *kind == "proxies" || *kind == "group" => {
@@ -334,7 +354,7 @@ async fn route(
 fn excluded(method: &Method, path: &[&str]) -> bool {
     matches!(
         (method, path),
-        (&Method::PATCH | &Method::PUT, ["configs"])
+        (&Method::PUT, ["configs"])
             | (&Method::POST, ["configs", "geo"])
             | (&Method::PATCH, ["rules", "disable"])
             | (&Method::GET, ["dns", "query"])
