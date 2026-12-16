@@ -29,7 +29,8 @@ The second replaces both branches on GitHub, where CI then tests them.
 `cargo metadata --format-version 1 >/dev/null` add what is missing.
 
 If upstream updated gotatun, the conflict is in `Cargo.toml`. AmneziaWG and Phobos need our fork of it:
-merge cfal/gotatun into its `feat/amnezia-phobos` branch, then set `rev` to the result.
+rebase its `feat/amnezia-phobos` branch on upstream's, with what cfal/gotatun changed, then set `rev`
+to the result.
 `DEPENDENCIES.md` says more.
 
 ## Changing AmneziaWG or Phobos
