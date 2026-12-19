@@ -20,7 +20,10 @@ pub struct RealityClientConfig {
 
 impl RealityClientConfig {
     pub fn create_connection(self) -> io::Result<TlsConnection> {
-        let crypto = provider(&self.cipher_suites);
+        let mut crypto = provider(&self.cipher_suites);
+        crypto
+            .kx_groups
+            .extend(self.client_hello.additional_key_shares());
         let schemes = crypto.signature_verification_algorithms.supported_schemes();
         self.create_connection_with_options(crypto, schemes, Arc::new(rustls::NoKeyLog {}))
     }

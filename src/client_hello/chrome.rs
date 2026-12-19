@@ -3,9 +3,10 @@
 //! Taken from 24 hellos sent by Chromium 159.0.8154.58 on Linux, captured
 //! 2026-12-19. uTLS's `HelloChrome_155` has the same content.
 
-use super::profile::{Body, Extension, Profile};
+use super::profile::{Body, Extension, GreaseEch, Profile};
 
 pub(super) static PROFILE: Profile = Profile {
+    grease_and_shuffle: true,
     cipher_suites: &[
         0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014,
         0x009c, 0x009d, 0x002f, 0x0035,
@@ -50,7 +51,14 @@ pub(super) static PROFILE: Profile = Profile {
         // trust_anchors
         Extension(51764, Body::Fixed(TRUST_ANCHORS)),
         // encrypted_client_hello
-        Extension(65037, Body::GreaseEch),
+        Extension(
+            65037,
+            Body::GreaseEch(GreaseEch {
+                aeads: &[0x0001],
+                payload_lens: &[144, 176, 208, 240],
+                real_public_key: true,
+            }),
+        ),
     ],
 };
 

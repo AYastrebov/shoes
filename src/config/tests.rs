@@ -255,10 +255,12 @@ async fn reality_client_hello_is_selected_with_cipher_suites() {
     };
     let ciphers = "          cipher_suites: [TLS_AES_128_GCM_SHA256]\n";
     let chrome = "          client_hello: chrome\n";
+    let firefox = "          client_hello: firefox\n";
     let rustls = "          client_hello: rustls\n";
     for fields in [
         String::new(),
         chrome.into(),
+        firefox.into(),
         rustls.into(),
         ciphers.into(),
         format!("{ciphers}{rustls}"),
@@ -267,9 +269,11 @@ async fn reality_client_hello_is_selected_with_cipher_suites() {
             .await
             .unwrap_or_else(|e| panic!("{fields}: {e}"));
     }
-    let error = load(&format!("{ciphers}{chrome}")).await.err().unwrap();
-    for field in ["client_hello", "cipher_suites"] {
-        assert!(error.to_string().contains(field), "{error}");
+    for browser in [chrome, firefox] {
+        let error = load(&format!("{ciphers}{browser}")).await.err().unwrap();
+        for field in ["client_hello", "cipher_suites"] {
+            assert!(error.to_string().contains(field), "{error}");
+        }
     }
     assert!(load("          client_hello: chrome_155\n").await.is_err());
     // Inline rule clients go through an untagged enum, which hides this message.
@@ -279,7 +283,7 @@ async fn reality_client_hello_is_selected_with_cipher_suites() {
             "protocol": {"type": "socks"}}
     }))
     .unwrap_err();
-    for name in ["chrome_155", "`chrome`", "`rustls`"] {
+    for name in ["chrome_155", "`chrome`", "`firefox`", "`rustls`"] {
         assert!(error.to_string().contains(name), "{error}");
     }
 }

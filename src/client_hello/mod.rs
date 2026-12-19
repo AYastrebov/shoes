@@ -9,10 +9,12 @@ use std::sync::Arc;
 
 use rustls::client::ClientHelloShaper;
 use rustls::compress::CertDecompressor;
+use rustls::crypto::SupportedKxGroup;
 use serde::{Deserialize, Serialize};
 
 mod chrome;
 mod decompress;
+mod firefox;
 mod profile;
 #[cfg(test)]
 mod tests;
@@ -23,6 +25,8 @@ mod tests;
 pub enum ClientHello {
     /// The newest Chrome profile shoes has.
     Chrome,
+    /// The newest Firefox profile shoes has.
+    Firefox,
     /// The TLS library's own hello.
     Rustls,
 }
@@ -34,9 +38,9 @@ impl ClientHello {
         match (configured, custom_cipher_suites) {
             (None, false) => Ok(Self::Chrome),
             (None, true) => Ok(Self::Rustls),
-            (Some(Self::Chrome), true) => Err(io::Error::new(
+            (Some(Self::Chrome | Self::Firefox), true) => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "client_hello: chrome has a fixed cipher list and cannot be combined with \
+                "client_hello: browsers have a fixed cipher list, which cannot be combined with \
                  cipher_suites; remove cipher_suites or set client_hello: rustls",
             )),
             (Some(hello), _) => Ok(hello),
@@ -48,9 +52,18 @@ impl ClientHello {
         self == Self::Chrome
     }
 
+    /// Groups with a key share beside X25519MLKEM768 and X25519.
+    pub fn additional_key_shares(self) -> Vec<&'static dyn SupportedKxGroup> {
+        match self {
+            Self::Firefox => vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1],
+            Self::Chrome | Self::Rustls => Vec::new(),
+        }
+    }
+
     pub fn shaper(self) -> Option<Arc<dyn ClientHelloShaper>> {
         match self {
             Self::Chrome => Some(Arc::new(&chrome::PROFILE)),
+            Self::Firefox => Some(Arc::new(&firefox::PROFILE)),
             Self::Rustls => None,
         }
     }
@@ -59,6 +72,7 @@ impl ClientHello {
     pub fn cert_decompressors(self) -> Vec<&'static dyn CertDecompressor> {
         match self {
             Self::Chrome => vec![&decompress::Brotli],
+            Self::Firefox => vec![&decompress::Zlib, &decompress::Brotli, &decompress::Zstd],
             Self::Rustls => Vec::new(),
         }
     }

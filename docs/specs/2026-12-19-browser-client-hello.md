@@ -4,7 +4,8 @@ Written 2026-12-19 against upstream `master` at `9171fb82`, which pins
 `cfal/rustls` `6703a28b` (rustls 0.23.49). The prototype below ran on
 `ac9642a2` with the previous pin, `f1a23c18` (0.23.46).
 
-Status: milestone 1 implemented; milestones 2 and 3 not started. Decided: extend
+Status: milestone 1 and Firefox from milestone 2 implemented; Safari and
+milestone 3 not started. Decided: extend
 the rustls fork, and make `chrome` the default for REALITY.
 
 ## Problem
@@ -65,11 +66,17 @@ Taken 2026-12-19 from browsers on Fedora, over TCP.
   and every constant extension body is equal too. `enc` in the GREASE ECH
   extension had its top bit clear in all 24; payloads were 144, 176, 208 or 240
   bytes.
-- **Firefox 162**, 4 hellos. JA4 `t13d1517h2_8daaf6152771_3e9721a6796e`, or with
-  one extension fewer `t13d1516h2_8daaf6152771_fe7c3632a08d`. uTLS's newest
-  profile, Firefox 148, gives `t13d1715h2_5b57614c22b0_a54fffd0eb61`, so
-  milestone 2 must start from captures, not from uTLS. Shares: X25519MLKEM768,
-  X25519 (reusing the hybrid's key) and P-256.
+- **Firefox 162.0**, 19 new profiles with hostnames of 4 to 75 characters. JA4
+  `t13d1517h2_8daaf6152771_3e9721a6796e`. When connections fail, the fourth and
+  later attempts leave out `compress_certificate`
+  (`t13d1516h2_8daaf6152771_fe7c3632a08d`); with working servers every profile sent
+  the full hello. uTLS's newest profile, Firefox 148, gives
+  `t13d1715h2_5b57614c22b0_a54fffd0eb61`, so it is no substitute for captures.
+  - No GREASE values and a fixed extension order.
+  - Shares: X25519MLKEM768, X25519 (reusing the hybrid's key) and P-256.
+  - GREASE ECH alternates between AES-128-GCM and ChaCha20-Poly1305. Its payload is
+    always 240 bytes. Its `enc` is random, not an X25519 key: the top bit was set in
+    11 of 27. Chrome's never is.
 
 ## Prototype results
 
@@ -97,6 +104,8 @@ hello lacked Firefox's P-256 share. Templates came from uTLS.
 | sing-box 1.15 branch, Mihomo Meta, both 2026-12-19 | 20/20 in each combination |
 | shoes | 20/20 in each combination |
 | Cover site accepting only P-384, behind shoes and Xray | fails with the documented error |
+
+`firefox` gives the same results on the same servers.
 
 `reality_interop` passes against the pinned Xray, including required and optional
 ML-DSA verification. The Linux release binary
@@ -128,7 +137,7 @@ Out:
 ```yaml
 protocol:
   type: reality
-  client_hello: chrome   # chrome (default) | rustls; firefox, safari in milestone 2
+  client_hello: chrome   # chrome (default) | firefox | rustls; safari later
 ```
 
 - `client_hello`, not `fingerprint`: `server_fingerprints` and
@@ -136,7 +145,7 @@ protocol:
   hashes in shoes.
 - `chrome` means the newest Chrome profile shoes ships. Versioned names are not
   accepted, so a config cannot pin an outdated browser.
-- `rustls` sends today's hello. It is the way back if a server rejects a shaped one.
+- `rustls` sends the hello shoes used before. It is the way back if a server rejects a shaped one.
 - Unknown values are configuration errors. The message lists the valid names except
   for clients written inline in a rule, where an untagged enum hides it.
 - In milestone 3 the field appears on `type: tls`, where omitting it means
@@ -213,8 +222,8 @@ New module `src/client_hello/`:
 
 - `profile.rs`: the declarative profile type, with constant extension bodies or a
   "fill in" marker, and its encoder, which implements the trait. GREASE and
-  shuffling are not configurable yet: Chrome uses both, Firefox neither.
-- `chrome.rs`, later `firefox.rs` and `safari.rs`.
+  shuffling are one switch: Chrome uses both, Firefox neither.
+- `chrome.rs` and `firefox.rs`, later `safari.rs`.
 - `decompress.rs`: certificate decompression.
 
 Filling rules for Chrome:
@@ -241,8 +250,10 @@ matches Xray's client and server. The Chrome profile's auth ECDH must therefore
 use the second key; a test must fail if it uses the hybrid's.
 
 Firefox reuses the hybrid's X25519 key but adds a P-256 share. `KeyShares::reality`
-holds a single exchange, so milestone 2 needs a small fork change to add
-exchanges that take no part in authentication.
+held a single exchange, so the fork gains `ClientHooks::additional_key_shares` for
+exchanges that take no part in authentication. A cover site that picks P-256
+cannot be imitated by a REALITY server, so the client sees the real certificate
+and reports an authentication failure.
 
 ### Certificate decompression
 
@@ -278,6 +289,9 @@ Beyond the hook, this needs:
   message, which rustls does not send. This is the likely cause of Google's
   `UnexpectedMessage` alert; confirm before building. Either implement the
   message in the fork or refuse `chrome` together with `h2`.
+- **Firefox's `record_size_limit` and `delegated_credential`.** rustls implements
+  neither. A server may ask for records smaller than rustls sends, or sign with a
+  delegated credential, and the connection then fails. REALITY servers do neither.
 - **HelloRetryRequest.** The second hello repeats the first one's GREASE values
   and extension order, and changes only the key share and cookie.
 - **Resumption.** Binders cover the hello, so shaping must run before they are

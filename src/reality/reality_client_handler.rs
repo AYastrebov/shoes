@@ -130,8 +130,8 @@ fn explain_retry(error: std::io::Error, client_hello: ClientHello) -> std::io::E
         return error;
     }
     let hint = match client_hello {
-        ClientHello::Chrome => " or set client_hello: rustls",
         ClientHello::Rustls => "",
+        _ => " or set client_hello: rustls",
     };
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
