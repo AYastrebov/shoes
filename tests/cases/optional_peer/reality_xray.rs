@@ -557,14 +557,16 @@ async fn reality_xray_hybrid_default_and_classical_fallback() {
         ..Case::default()
     })
     .await;
-    for hybrid in [true, false] {
-        run_case(Case {
-            server_xray: true,
-            hybrid,
-            client_hello: Some("rustls"),
-            ..Case::default()
-        })
-        .await;
+    for client_hello in ["firefox", "rustls"] {
+        for hybrid in [true, false] {
+            run_case(Case {
+                server_xray: true,
+                hybrid,
+                client_hello: Some(client_hello),
+                ..Case::default()
+            })
+            .await;
+        }
     }
 }
 
@@ -620,4 +622,13 @@ async fn reality_xray_vision_hybrid() {
         })
         .await;
     }
+    run_case(Case {
+        server_xray: true,
+        sign: true,
+        verify: true,
+        vision: true,
+        client_hello: Some("firefox"),
+        ..Case::default()
+    })
+    .await;
 }

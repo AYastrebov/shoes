@@ -521,7 +521,7 @@ pub enum ClientProxyConfig {
         )]
         cipher_suites: NoneOrSome<crate::reality::CipherSuite>,
 
-        /// ClientHello to send: "chrome" or "rustls" (the TLS library's own).
+        /// ClientHello to send: "chrome", "firefox" or "rustls" (the TLS library's own).
         /// Defaults to "chrome", or to "rustls" when cipher_suites is set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_hello: Option<crate::client_hello::ClientHello>,

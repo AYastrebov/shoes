@@ -60,6 +60,7 @@ pub(super) struct ClientAuthentication {
     server_key: [u8; 32],
     short_id: [u8; 8],
     separate_x25519_share: bool,
+    additional_key_shares: Vec<&'static dyn SupportedKxGroup>,
     shared: Option<Zeroizing<[u8; 32]>>,
     context: Arc<Mutex<VerificationContext>>,
 }
@@ -93,6 +94,7 @@ pub(super) fn client_authentication(
             server_key: config.public_key,
             short_id: config.short_id,
             separate_x25519_share: config.client_hello.separate_x25519_share(),
+            additional_key_shares: config.client_hello.additional_key_shares(),
             shared: None,
             context: context.clone(),
         },
@@ -224,6 +226,13 @@ impl rustls::reality::ClientHooks for ClientAuthentication {
             public: share,
             group: kx.name(),
         }))
+    }
+
+    fn additional_key_shares(&self) -> Vec<NamedGroup> {
+        self.additional_key_shares
+            .iter()
+            .map(|group| group.name())
+            .collect()
     }
 
     fn session_id(&mut self, hello: &[u8]) -> Result<[u8; 32], Error> {
