@@ -244,3 +244,55 @@ async fn path_permissions_loader_preserves_leading_zero_octal_modes() {
         assert_eq!(server.path_permissions.unwrap().mode.unwrap().0, 0o600);
     }
 }
+
+#[tokio::test]
+async fn reality_client_hello_is_selected_with_cipher_suites() {
+    let load = |fields: &str| {
+        let yaml = format!(
+            r#"- address: 127.0.0.1:1080
+  protocol: {{type: socks}}
+  rules:
+    - masks: 0.0.0.0/0
+      action: allow
+      client_chain:
+        address: 192.0.2.1:443
+        protocol:
+          type: reality
+          public_key: CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          short_id: "01"
+          sni_hostname: cover.test
+{fields}          protocol: {{type: socks}}
+"#
+        );
+        async move { compile_configs(parse_config_yaml(&yaml).map_err(std::io::Error::other)?).await }
+    };
+    let ciphers = "          cipher_suites: [TLS_AES_128_GCM_SHA256]\n";
+    let chrome = "          client_hello: chrome\n";
+    let rustls = "          client_hello: rustls\n";
+    for fields in [
+        String::new(),
+        chrome.into(),
+        rustls.into(),
+        ciphers.into(),
+        format!("{ciphers}{rustls}"),
+    ] {
+        load(&fields)
+            .await
+            .unwrap_or_else(|e| panic!("{fields}: {e}"));
+    }
+    let error = load(&format!("{ciphers}{chrome}")).await.err().unwrap();
+    for field in ["client_hello", "cipher_suites"] {
+        assert!(error.to_string().contains(field), "{error}");
+    }
+    assert!(load("          client_hello: chrome_155\n").await.is_err());
+    // Inline rule clients go through an untagged enum, which hides this message.
+    let error = serde_json::from_value::<super::ClientConfig>(serde_json::json!({
+        "address": "192.0.2.1:443",
+        "protocol": {"type": "reality", "public_key": "", "client_hello": "chrome_155",
+            "protocol": {"type": "socks"}}
+    }))
+    .unwrap_err();
+    for name in ["chrome_155", "`chrome`", "`rustls`"] {
+        assert!(error.to_string().contains(name), "{error}");
+    }
+}

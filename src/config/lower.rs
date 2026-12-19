@@ -117,6 +117,7 @@ fn client_protocol(
             short_id,
             sni_hostname,
             cipher_suites,
+            client_hello,
             vision,
             protocol,
         } => ResolvedClientProxyConfig::Reality {
@@ -125,6 +126,7 @@ fn client_protocol(
             short_id,
             sni_hostname,
             cipher_suites,
+            client_hello,
             vision,
             protocol: Box::new(client_protocol(*protocol, None)),
         },

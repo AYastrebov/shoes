@@ -11,8 +11,9 @@ Regenerate [dependency notices](THIRD_PARTY_NOTICES.md) after lockfile changes.
 
 The workspace patches in `Cargo.toml` are required by checkout/release builds:
 
-- `cfal/rustls`: REALITY/TLS integration; retain the matching exact rustls
-  requirements in both workspace manifests.
+- `AYastrebov/rustls`: REALITY/TLS integration from `cfal/rustls` plus the
+  ClientHello shaper hook; retain the matching exact rustls requirements in both
+  workspace manifests.
 - `cfal/BLAKE3`: binary-context derivation for VLESS Encryption.
 - `cfal/h3`: empty-DATA handling, a 64 KiB default decoded-header limit and
   per-stream rejection of oversized HEADERS. Shoes and Hickory share both
@@ -622,6 +623,9 @@ consumers after re-resolution.
   and subsequent key-share changes at the next rebase. The macOS Notify,
   Android parking_lot and curve25519-dalek constraints above still apply.
   JNI 0.22.5 requires windows-link 0.100 while ipconfig requires 0.101.
+- brotli-decompressor 6 decompresses the certificates that the Chrome
+  ClientHello offers to accept. Keep it separate from rustls's `brotli` feature,
+  which also adds the compressor.
 - Go 1.27.5 builds the existing peers with new binary cache keys. Coverage
   uses cargo-llvm-cov 0.9.4. The Rust toolchain action and action-gh-release
   3.0.6 retain their inputs and permissions. Rust, Node, mobile and release

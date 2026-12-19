@@ -59,6 +59,7 @@ struct VerificationContext {
 pub(super) struct ClientAuthentication {
     server_key: [u8; 32],
     short_id: [u8; 8],
+    separate_x25519_share: bool,
     shared: Option<Zeroizing<[u8; 32]>>,
     context: Arc<Mutex<VerificationContext>>,
 }
@@ -91,6 +92,7 @@ pub(super) fn client_authentication(
         ClientAuthentication {
             server_key: config.public_key,
             short_id: config.short_id,
+            separate_x25519_share: config.client_hello.separate_x25519_share(),
             shared: None,
             context: context.clone(),
         },
@@ -102,8 +104,29 @@ pub(super) fn client_authentication(
     )
 }
 
-struct ClientExchange {
+struct X25519Key {
     private: Zeroizing<[u8; 32]>,
+    public: [u8; 32],
+}
+
+impl X25519Key {
+    fn generate() -> Result<Self, Error> {
+        let mut private = Zeroizing::new([0; 32]);
+        rand::rng().fill_bytes(private.as_mut());
+        let key = agreement::PrivateKey::from_private_key(&agreement::X25519, private.as_ref())
+            .map_err(|_| crypto_error())?;
+        let public = key.compute_public_key().map_err(|_| crypto_error())?;
+        Ok(Self {
+            public: public.as_ref().try_into().map_err(|_| crypto_error())?,
+            private,
+        })
+    }
+}
+
+struct ClientExchange {
+    x25519: X25519Key,
+    /// Key of the classical share beside a hybrid one. `None` repeats `x25519` there.
+    classical: Option<X25519Key>,
     mlkem: Option<kem::DecapsulationKey>,
     public: Vec<u8>,
     group: NamedGroup,
@@ -122,8 +145,9 @@ impl ActiveKeyExchange for ClientExchange {
                 .ok_or(Error::PeerMisbehaved(
                     rustls::PeerMisbehaved::InvalidKeyShare,
                 ))?;
-        let x25519 =
-            Zeroizing::new(perform_ecdh(&self.private, x25519_peer).map_err(|_| crypto_error())?);
+        let x25519 = Zeroizing::new(
+            perform_ecdh(&self.x25519.private, x25519_peer).map_err(|_| crypto_error())?,
+        );
         let mut shared = Zeroizing::new(Vec::with_capacity(64));
         if offset != 0 {
             let kem = self.mlkem.as_ref().ok_or_else(crypto_error)?;
@@ -146,13 +170,21 @@ impl ActiveKeyExchange for ClientExchange {
 
     fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
         (self.group == NamedGroup::X25519MLKEM768)
-            .then(|| (NamedGroup::X25519, &self.public[self.public.len() - 32..]))
+            .then(|| (NamedGroup::X25519, self.classical().public.as_slice()))
     }
 
     fn complete_hybrid_component(self: Box<Self>, peer: &[u8]) -> Result<SharedSecret, Error> {
         let peer = peer.try_into().map_err(|_| crypto_error())?;
-        let shared = Zeroizing::new(perform_ecdh(&self.private, peer).map_err(|_| crypto_error())?);
+        let shared = Zeroizing::new(
+            perform_ecdh(&self.classical().private, peer).map_err(|_| crypto_error())?,
+        );
         Ok(SharedSecret::from(shared.as_ref()))
+    }
+}
+
+impl ClientExchange {
+    fn classical(&self) -> &X25519Key {
+        self.classical.as_ref().unwrap_or(&self.x25519)
     }
 }
 
@@ -164,13 +196,14 @@ impl rustls::reality::ClientHooks for ClientAuthentication {
         if !matches!(kx.name(), NamedGroup::X25519 | NamedGroup::X25519MLKEM768) {
             return Err(crypto_error());
         }
-        let mut private = Zeroizing::new([0; 32]);
-        rand::rng().fill_bytes(private.as_mut());
-        let key = agreement::PrivateKey::from_private_key(&agreement::X25519, private.as_ref())
-            .map_err(|_| crypto_error())?;
-        let public = key.compute_public_key().map_err(|_| crypto_error())?;
+        let x25519 = X25519Key::generate()?;
+        let classical = (self.separate_x25519_share && kx.name() == NamedGroup::X25519MLKEM768)
+            .then(X25519Key::generate)
+            .transpose()?;
+        // Servers authenticate with the standalone X25519 share when there is one.
+        let auth_key = classical.as_ref().unwrap_or(&x25519);
         self.shared = Some(Zeroizing::new(
-            perform_ecdh(&private, &self.server_key).map_err(|_| crypto_error())?,
+            perform_ecdh(&auth_key.private, &self.server_key).map_err(|_| crypto_error())?,
         ));
         let (mlkem, mut share) = if kx.name() == NamedGroup::X25519MLKEM768 {
             let key =
@@ -183,9 +216,10 @@ impl rustls::reality::ClientHooks for ClientAuthentication {
         } else {
             (None, Vec::new())
         };
-        share.extend_from_slice(public.as_ref());
+        share.extend_from_slice(&x25519.public);
         Ok(Box::new(ClientExchange {
-            private,
+            x25519,
+            classical,
             mlkem,
             public: share,
             group: kx.name(),

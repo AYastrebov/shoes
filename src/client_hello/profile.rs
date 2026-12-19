@@ -1,0 +1,211 @@
+//! Encodes a hello from a declarative profile and rustls's own hello.
+
+use aws_lc_rs::agreement;
+use rand::RngExt;
+use rand::seq::{IndexedRandom, SliceRandom};
+use rustls::Error;
+use rustls::client::ClientHelloShaper;
+
+/// A browser that uses GREASE and shuffles its extensions.
+#[derive(Debug)]
+pub(super) struct Profile {
+    /// Without the leading GREASE value.
+    pub(super) cipher_suites: &'static [u16],
+    /// In any order, without the GREASE extensions around them.
+    pub(super) extensions: &'static [Extension],
+}
+
+#[derive(Debug)]
+pub(super) struct Extension(pub(super) u16, pub(super) Body);
+
+#[derive(Debug)]
+pub(super) enum Body {
+    /// Copied from rustls's hello, and left out if absent there.
+    Keep,
+    Fixed(&'static [u8]),
+    /// Supported groups after a GREASE value.
+    Groups(&'static [u16]),
+    /// Signature schemes after a GREASE value.
+    SignatureSchemes(&'static [u16]),
+    /// Supported versions after a GREASE value.
+    Versions(&'static [u16]),
+    /// A GREASE share, then rustls's shares.
+    KeyShares,
+    GreaseEch,
+}
+
+/// GREASE values of one hello (RFC 8701).
+struct Grease {
+    cipher_suite: u16,
+    /// Shared by supported groups and key shares.
+    group: u16,
+    version: u16,
+    signature_scheme: u16,
+    first_extension: u16,
+    last_extension: u16,
+}
+
+impl Grease {
+    fn new() -> Self {
+        let mut rng = rand::rng();
+        let mut value = || u16::from(rng.random::<u8>() & 0xf0 | 0x0a) * 0x0101;
+        let first_extension = value();
+        let mut last_extension = value();
+        if last_extension == first_extension {
+            last_extension ^= 0x1010;
+        }
+        Self {
+            cipher_suite: value(),
+            group: value(),
+            version: value(),
+            signature_scheme: value(),
+            first_extension,
+            last_extension,
+        }
+    }
+}
+
+impl ClientHelloShaper for &'static Profile {
+    fn shape(&self, hello: &[u8], previous: Option<&[u8]>) -> Result<Vec<u8>, Error> {
+        if previous.is_some() {
+            // A second hello must repeat the first one's GREASE values and order.
+            return Err(Error::General(
+                "browser ClientHello cannot answer a HelloRetryRequest".into(),
+            ));
+        }
+        self.encode(hello)
+            .ok_or_else(|| Error::General("cannot read the TLS library's ClientHello".into()))
+    }
+}
+
+impl Profile {
+    fn encode(&self, hello: &[u8]) -> Option<Vec<u8>> {
+        let own = Hello::parse(hello)?;
+        let grease = Grease::new();
+
+        let mut extensions = Vec::with_capacity(self.extensions.len());
+        for Extension(typ, body) in self.extensions {
+            let body = match body {
+                Body::Keep => match own.extension(*typ) {
+                    Some(body) => body.to_vec(),
+                    None => continue,
+                },
+                Body::Fixed(body) => body.to_vec(),
+                Body::Groups(groups) => with_u16_len(&u16s(grease.group, groups)),
+                Body::SignatureSchemes(schemes) => {
+                    with_u16_len(&u16s(grease.signature_scheme, schemes))
+                }
+                Body::Versions(versions) => {
+                    let list = u16s(grease.version, versions);
+                    let mut body = vec![list.len() as u8];
+                    body.extend(list);
+                    body
+                }
+                Body::KeyShares => {
+                    let mut shares = grease.group.to_be_bytes().to_vec();
+                    shares.extend([0, 1, 0]);
+                    shares.extend(own.extension(*typ)?.get(2..)?);
+                    with_u16_len(&shares)
+                }
+                Body::GreaseEch => grease_ech()?,
+            };
+            extensions.push((*typ, body));
+        }
+        extensions.shuffle(&mut rand::rng());
+        extensions.insert(0, (grease.first_extension, Vec::new()));
+        extensions.push((grease.last_extension, vec![0]));
+
+        let mut out = own.prefix.to_vec();
+        out.extend(with_u16_len(&u16s(grease.cipher_suite, self.cipher_suites)));
+        out.extend(own.compression_methods);
+        let mut encoded = Vec::with_capacity(2048);
+        for (typ, body) in extensions {
+            encoded.extend(typ.to_be_bytes());
+            encoded.extend(with_u16_len(&body));
+        }
+        out.extend(with_u16_len(&encoded));
+        let len = (out.len() - 4) as u32;
+        out[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
+        Some(out)
+    }
+}
+
+/// An `encrypted_client_hello` extension with no key behind it, as BoringSSL
+/// sends when the server has published none.
+fn grease_ech() -> Option<Vec<u8>> {
+    let mut rng = rand::rng();
+    // Outer hello; HKDF-SHA256 with AES-128-GCM.
+    let mut body = vec![0, 0, 1, 0, 1, rng.random()];
+    // A real public key: random bytes would show in the bit X25519 leaves clear.
+    let enc = agreement::PrivateKey::generate(&agreement::X25519)
+        .and_then(|key| key.compute_public_key())
+        .ok()?;
+    body.extend(with_u16_len(enc.as_ref()));
+    let mut payload = vec![0; *[144, 176, 208, 240].choose(&mut rng)?];
+    rng.fill(payload.as_mut_slice());
+    body.extend(with_u16_len(&payload));
+    Some(body)
+}
+
+fn u16s(first: u16, rest: &[u16]) -> Vec<u8> {
+    std::iter::once(&first)
+        .chain(rest)
+        .flat_map(|value| value.to_be_bytes())
+        .collect()
+}
+
+fn with_u16_len(body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + body.len());
+    out.extend((body.len() as u16).to_be_bytes());
+    out.extend(body);
+    out
+}
+
+/// The parts of a ClientHello handshake message.
+pub(super) struct Hello<'a> {
+    /// Handshake header, version, random and session ID.
+    pub(super) prefix: &'a [u8],
+    /// Without its length.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) cipher_suites: &'a [u8],
+    /// With its length.
+    pub(super) compression_methods: &'a [u8],
+    pub(super) extensions: Vec<(u16, &'a [u8])>,
+}
+
+impl<'a> Hello<'a> {
+    pub(super) fn parse(hello: &'a [u8]) -> Option<Self> {
+        let (prefix, rest) = hello.split_at_checked(39 + usize::from(*hello.get(38)?))?;
+        let (cipher_suites, rest) = split_u16(rest)?;
+        let (compression_methods, rest) = rest.split_at_checked(1 + usize::from(*rest.first()?))?;
+        let (mut list, rest) = split_u16(rest)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let mut extensions = Vec::new();
+        while !list.is_empty() {
+            let (typ, rest) = list.split_first_chunk()?;
+            let (body, rest) = split_u16(rest)?;
+            extensions.push((u16::from_be_bytes(*typ), body));
+            list = rest;
+        }
+        Some(Self {
+            prefix,
+            cipher_suites,
+            compression_methods,
+            extensions,
+        })
+    }
+
+    pub(super) fn extension(&self, typ: u16) -> Option<&'a [u8]> {
+        self.extensions
+            .iter()
+            .find(|(t, _)| *t == typ)
+            .map(|(_, body)| *body)
+    }
+}
+
+fn split_u16(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = data.split_first_chunk()?;
+    rest.split_at_checked(usize::from(u16::from_be_bytes(*len)))
+}

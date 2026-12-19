@@ -27,11 +27,23 @@ protocol:
   short_id: string             # Your client ID (hex, 0-16 chars)
   sni_hostname: string         # SNI to send (must match server's reality_targets key)
   cipher_suites: [string]      # Optional TLS 1.3 cipher suites
+  client_hello: chrome         # ClientHello to send: chrome (default) or rustls
   vision: false                # Enable Vision (requires VLESS inner protocol)
   protocol: ClientProxyConfig  # Inner protocol (typically VLESS)
 ```
 
 **Reality 密码套件：** 有效值为 `TLS_AES_128_GCM_SHA256`、`TLS_AES_256_GCM_SHA384`、`TLS_CHACHA20_POLY1305_SHA256`。如果未指定，则提供/支持所有三个。
+
+**ClientHello：** `client_hello` 决定观察者看到的握手特征。
+
+- `chrome` 发送当前桌面版 Chrome 的 ClientHello，包括其密码套件列表、扩展顺序和 GREASE 值。这是默认值。该配置随 shoes 版本跟进 Chrome，因此没有带版本号的名称。
+- `rustls` 发送 TLS 库自身的 ClientHello，即引入此设置之前 shoes 的行为。
+
+Chrome 的密码套件列表是固定的。如果客户端设置了 `cipher_suites` 但未设置 `client_hello`，则发送 `rustls` 的 ClientHello 并记录警告。同时设置 `cipher_suites` 和 `client_hello: chrome` 会报错。
+
+`chrome` 的 ClientHello 还会列出 P-256 和 P-384，但不发送对应的密钥。如果目标优先选择其中之一而不是 X25519，就会返回 HelloRetryRequest，客户端会报告服务器请求了没有密钥共享的密钥交换组。请选择其他目标，或设置 `client_hello: rustls`。
+
+只有 ClientHello 模仿 Chrome，握手之后的流量并不模仿。
 
 Reality 首先提供 `X25519MLKEM768`，并提供 X25519 后备。服务器跟随伪装目标选择的组；选择 PQ-preferring TLS 1.3 目标来协商混合密钥交换。旧版 X25519 客户端仍受支持。调试日志报告经过身份验证的连接的 `negotiated_group`。
 

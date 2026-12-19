@@ -6,6 +6,7 @@ use log::debug;
 
 use crate::address::NetLocation;
 use crate::anytls::{AnyTlsClientHandler, PaddingFactory};
+use crate::client_hello::ClientHello;
 use crate::client_proxy_selector::{ClientProxySelector, ConnectAction, ConnectRule};
 use crate::config::{
     ResolvedClientProxyConfig, ResolvedRuleActionConfig, ResolvedRuleConfig,
@@ -297,6 +298,7 @@ pub(crate) fn create_with_hop_context(
             short_id,
             sni_hostname,
             cipher_suites,
+            client_hello,
             vision,
             protocol,
         } => {
@@ -318,6 +320,7 @@ pub(crate) fn create_with_hop_context(
             let server_name = crate::reality::parse_server_name(&sni_hostname)?;
 
             let cipher_suites = cipher_suites.into_vec();
+            let client_hello = ClientHello::for_reality(client_hello, !cipher_suites.is_empty())?;
 
             if vision {
                 let ResolvedClientProxyConfig::Vless {
@@ -340,7 +343,8 @@ pub(crate) fn create_with_hop_context(
                         user_id_bytes,
                         *udp_enabled,
                     )
-                    .with_mldsa65_verify(mldsa65_verify),
+                    .with_mldsa65_verify(mldsa65_verify)
+                    .with_client_hello(client_hello),
                 )
             } else {
                 let inner_handler =
@@ -353,7 +357,8 @@ pub(crate) fn create_with_hop_context(
                         cipher_suites,
                         inner_handler,
                     )
-                    .with_mldsa65_verify(mldsa65_verify),
+                    .with_mldsa65_verify(mldsa65_verify)
+                    .with_client_hello(client_hello),
                 )
             }
         }
