@@ -20,7 +20,7 @@ resolver = "3"
 
 [patch.crates-io]
 # REALITY patches on stable rustls: reality/0.23.49-b2228364e2f5. Pins the patched commit, not the branch.
-rustls = { git = "https://github.com/cfal/rustls", rev = "6703a28b844bfe36708a2f65f92f58856d2ddea7" }
+rustls = { git = "https://github.com/AYastrebov/rustls", rev = "4c690c14b2348968ad25410bc98aab966cee761c" }
 blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "965662a46e25fbc2adaffe9891989c08e3d4930d" }
 # Preserves empty DATA probes and stream-scoped HEADERS limits for Shoes and Hickory.
 h3 = { git = "https://github.com/cfal/h3", rev = "0499e8647bf4d95d2658370feadeeea900638502" }
@@ -128,6 +128,7 @@ aws-lc-rs = { version = "*", default-features = false }
 base64 = "*"
 blake2 = "0.11"
 blake3 = "*"
+brotli-decompressor = "6"
 bytes = "*"
 chrono = "*"
 dashmap = "*"

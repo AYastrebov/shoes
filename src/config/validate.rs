@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
+use crate::client_hello::ClientHello;
 use crate::dns::ParsedDnsUrl;
 use crate::option_util::{NoneOrOne, NoneOrSome, OneOrSome};
 use crate::reality::{decode_private_key, decode_short_id};
@@ -1799,9 +1800,19 @@ fn validate_client_proxy_config(
             mldsa65_verify,
             short_id,
             sni_hostname,
+            cipher_suites,
+            client_hello,
             protocol,
             ..
         } => {
+            ClientHello::for_reality(*client_hello, !cipher_suites.is_empty())?;
+            if client_hello.is_none() && !cipher_suites.is_empty() {
+                log::warn!(
+                    "Reality client sets cipher_suites, so it sends the TLS library's ClientHello \
+                     instead of a browser's. Remove cipher_suites, or set client_hello: rustls to \
+                     silence this warning."
+                );
+            }
             crate::reality::decode_public_key(public_key).map_err(std::io::Error::other)?;
             if let Some(key) = mldsa65_verify {
                 crate::reality::decode_mldsa65_verify(key)?;

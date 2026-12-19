@@ -31,11 +31,31 @@ protocol:
   short_id: string             # Your client ID (hex, 0-16 chars)
   sni_hostname: string         # SNI to send (must match server's reality_targets key)
   cipher_suites: [string]      # Optional TLS 1.3 cipher suites
+  client_hello: chrome         # ClientHello to send: chrome (default) or rustls
   vision: false                # Enable Vision (requires VLESS inner protocol)
   protocol: ClientProxyConfig  # Inner protocol (typically VLESS)
 ```
 
 **Reality cipher suites:** Valid values are `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`. If not specified, all three are offered/supported.
+
+**ClientHello:** `client_hello` selects how the handshake looks to an observer.
+
+- `chrome` sends the ClientHello of a current desktop Chrome, including its
+  cipher list, extension order and GREASE values. It is the default. The profile
+  follows Chrome in shoes releases, so there are no versioned names.
+- `rustls` sends the TLS library's own ClientHello, which shoes used before this
+  setting existed.
+
+Chrome's cipher list is fixed. A client that sets `cipher_suites` without
+`client_hello` sends the `rustls` hello and logs a warning. Setting
+`cipher_suites` together with `client_hello: chrome` is an error.
+
+The `chrome` hello also lists P-256 and P-384 without sending keys for them. A
+target that prefers one of those over X25519 answers with a HelloRetryRequest,
+and the client reports that the server asked for a key exchange group without a
+key share. Choose another target, or set `client_hello: rustls`.
+
+Only the ClientHello imitates Chrome. Traffic after the handshake does not.
 
 Reality offers `X25519MLKEM768` first, with X25519 fallback. Servers follow the camouflage target's selected group; choose a PQ-preferring TLS 1.3 target to negotiate hybrid key exchange. Legacy X25519 clients remain supported. Debug logs report the authenticated connection's `negotiated_group`.
 

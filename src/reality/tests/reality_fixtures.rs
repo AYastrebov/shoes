@@ -70,6 +70,7 @@ pub(in crate::reality) fn configs(
             short_id: [1; 8],
             server_name: "cover.test".try_into().unwrap(),
             cipher_suites: vec![cipher],
+            client_hello: crate::client_hello::ClientHello::Rustls,
         },
         RealityServerConfig {
             mldsa65_key: None,

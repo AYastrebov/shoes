@@ -295,8 +295,13 @@ impl<IO: AsyncStream> CryptoTlsStream<IO> {
         if !self.session.is_reality() {
             return error;
         }
+        // The client explains an unsupported HelloRetryRequest from its kind.
+        let kind = match error.kind() {
+            io::ErrorKind::Unsupported => io::ErrorKind::Unsupported,
+            _ => io::ErrorKind::InvalidData,
+        };
         io::Error::new(
-            io::ErrorKind::InvalidData,
+            kind,
             format!(
                 "reality {} error processing new packets: {:?}",
                 if self.session.is_server() {
