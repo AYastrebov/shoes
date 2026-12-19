@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- REALITY clients now send the ClientHello of desktop Chrome by default instead of rustls's own. It is about 500 bytes larger and may span two TCP segments. It also lists P-256 and P-384, so a REALITY target that prefers one of them over X25519 no longer works; choose another target or set `client_hello: rustls` to restore the previous hello. Clients that set `cipher_suites` keep the rustls hello and log a warning. See [REALITY client settings](https://shoes-rs.github.io/protocols/reality/#client).
 - Added Xray's XHTTP client request layout settings: query, header and cookie placement of session IDs and sequence numbers, session ID tables, obfuscated padding placement and the `tokenish` padding method, the upload method, and packets in headers or cookies. Clients can reach Xray servers that require these settings; default requests and Shoes servers are unchanged. See [XHTTP request layout](https://shoes-rs.github.io/protocols/xhttp/#request-layout).
 - Updated AWS-LC to fix undefined behavior in AES key setup and improve key cleanup. On builds using jemalloc, [version 5.4](https://github.com/tikv/jemallocator/releases/tag/0.8.0) now adjusts thread caches automatically and ignores seven retired cache settings.
 - Updated HTTP header validation and ACME dependencies. Configured UTF-8 header values, outbound Hysteria2 password bytes, and the P-256 keys used for ACME accounts, certificates and challenges are unchanged.

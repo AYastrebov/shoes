@@ -421,6 +421,7 @@ async fn authenticated_non_vision_oversized_preread_returns_error_without_panick
         short_id: [0; 8],
         server_name: "localhost".try_into().unwrap(),
         cipher_suites: Vec::new(),
+        client_hello: crate::client_hello::ClientHello::Rustls,
     }
     .create_connection()
     .unwrap();

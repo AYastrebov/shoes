@@ -44,6 +44,7 @@ mod atomic;
 mod buf_reader;
 mod certificates;
 mod clash_api;
+mod client_hello;
 mod client_proxy_chain;
 mod client_proxy_selector;
 mod clock;

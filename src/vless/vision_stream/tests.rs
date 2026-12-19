@@ -182,6 +182,7 @@ fn reality_connections() -> (TlsConnection, TlsConnection) {
         short_id: [0; 8],
         server_name: "localhost".try_into().unwrap(),
         cipher_suites: Vec::new(),
+        client_hello: crate::client_hello::ClientHello::Rustls,
     }
     .create_connection()
     .unwrap();

@@ -5,6 +5,7 @@ use rustls::pki_types::ServerName;
 
 use super::CipherSuite;
 use super::reality_rustls_adapter::{client_authentication, provider};
+use crate::client_hello::ClientHello;
 use crate::crypto::{TlsConnection, tls_error};
 
 #[derive(Clone)]
@@ -14,6 +15,7 @@ pub struct RealityClientConfig {
     pub short_id: [u8; 8],
     pub server_name: ServerName<'static>,
     pub cipher_suites: Vec<CipherSuite>,
+    pub client_hello: ClientHello,
 }
 
 impl RealityClientConfig {
@@ -40,7 +42,8 @@ impl RealityClientConfig {
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
         tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        tls.cert_decompressors.clear();
+        tls.cert_decompressors = self.client_hello.cert_decompressors();
+        tls.client_hello_shaper = self.client_hello.shaper();
         tls.key_log = key_log;
         let connection =
             rustls::ClientConnection::new_reality(Arc::new(tls), self.server_name, Box::new(hooks))

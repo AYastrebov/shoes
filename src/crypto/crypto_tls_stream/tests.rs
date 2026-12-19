@@ -808,6 +808,7 @@ async fn reality_certificate_errors_match_across_read_modes() {
             short_id: [0; 8],
             server_name: "localhost".try_into().unwrap(),
             cipher_suites: Vec::new(),
+            client_hello: crate::client_hello::ClientHello::Rustls,
         }
         .create_connection()
         .unwrap();

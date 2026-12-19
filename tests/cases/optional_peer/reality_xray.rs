@@ -267,6 +267,8 @@ struct Case {
     padded: bool,
     vision: bool,
     fingerprint: &'static str,
+    /// For shoes clients; `None` leaves the default.
+    client_hello: Option<&'static str>,
 }
 
 impl Default for Case {
@@ -281,6 +283,7 @@ impl Default for Case {
             padded: true,
             vision: false,
             fingerprint: "chrome",
+            client_hello: None,
         }
     }
 }
@@ -406,6 +409,9 @@ impl Case {
                 }]
             }])
         };
+        if let (Some(hello), false) = (self.client_hello, self.client_xray) {
+            config[0]["rules"][0]["client_chain"]["protocol"]["client_hello"] = json!(hello);
+        }
         if self.verify {
             if self.client_xray {
                 config["outbounds"][0]["streamSettings"]["realitySettings"]["mldsa65Verify"] =
@@ -551,6 +557,15 @@ async fn reality_xray_hybrid_default_and_classical_fallback() {
         ..Case::default()
     })
     .await;
+    for hybrid in [true, false] {
+        run_case(Case {
+            server_xray: true,
+            hybrid,
+            client_hello: Some("rustls"),
+            ..Case::default()
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
