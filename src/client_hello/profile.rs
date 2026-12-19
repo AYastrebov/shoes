@@ -6,12 +6,15 @@ use rand::seq::{IndexedRandom, SliceRandom};
 use rustls::Error;
 use rustls::client::ClientHelloShaper;
 
-/// A browser that uses GREASE and shuffles its extensions.
+/// How one browser builds its hello.
 #[derive(Debug)]
 pub(super) struct Profile {
+    /// Adds GREASE values and shuffles the extensions between two GREASE ones, as
+    /// Chrome does.
+    pub(super) grease_and_shuffle: bool,
     /// Without the leading GREASE value.
     pub(super) cipher_suites: &'static [u16],
-    /// In any order, without the GREASE extensions around them.
+    /// Without the GREASE extensions around them.
     pub(super) extensions: &'static [Extension],
 }
 
@@ -23,15 +26,28 @@ pub(super) enum Body {
     /// Copied from rustls's hello, and left out if absent there.
     Keep,
     Fixed(&'static [u8]),
-    /// Supported groups after a GREASE value.
+    /// Supported groups, after any GREASE value.
     Groups(&'static [u16]),
-    /// Signature schemes after a GREASE value.
+    /// Signature schemes, after any GREASE value.
     SignatureSchemes(&'static [u16]),
-    /// Supported versions after a GREASE value.
+    /// Supported versions, after any GREASE value.
     Versions(&'static [u16]),
-    /// A GREASE share, then rustls's shares.
+    /// rustls's shares, after any GREASE share.
     KeyShares,
-    GreaseEch,
+    GreaseEch(GreaseEch),
+}
+
+/// An `encrypted_client_hello` extension with no key behind it, sent when the
+/// server has published none.
+#[derive(Debug)]
+pub(super) struct GreaseEch {
+    /// One is chosen per connection. The KDF is always HKDF-SHA256.
+    pub(super) aeads: &'static [u16],
+    /// One is chosen per connection.
+    pub(super) payload_lens: &'static [usize],
+    /// Whether `enc` is a real X25519 public key or random bytes. They can be told
+    /// apart, because X25519 leaves the top bit clear.
+    pub(super) real_public_key: bool,
 }
 
 /// GREASE values of one hello (RFC 8701).
@@ -81,7 +97,8 @@ impl ClientHelloShaper for &'static Profile {
 impl Profile {
     fn encode(&self, hello: &[u8]) -> Option<Vec<u8>> {
         let own = Hello::parse(hello)?;
-        let grease = Grease::new();
+        let grease = self.grease_and_shuffle.then(Grease::new);
+        let grease = grease.as_ref();
 
         let mut extensions = Vec::with_capacity(self.extensions.len());
         for Extension(typ, body) in self.extensions {
@@ -91,32 +108,40 @@ impl Profile {
                     None => continue,
                 },
                 Body::Fixed(body) => body.to_vec(),
-                Body::Groups(groups) => with_u16_len(&u16s(grease.group, groups)),
+                Body::Groups(groups) => with_u16_len(&u16s(grease.map(|g| g.group), groups)),
                 Body::SignatureSchemes(schemes) => {
-                    with_u16_len(&u16s(grease.signature_scheme, schemes))
+                    with_u16_len(&u16s(grease.map(|g| g.signature_scheme), schemes))
                 }
                 Body::Versions(versions) => {
-                    let list = u16s(grease.version, versions);
+                    let list = u16s(grease.map(|g| g.version), versions);
                     let mut body = vec![list.len() as u8];
                     body.extend(list);
                     body
                 }
                 Body::KeyShares => {
-                    let mut shares = grease.group.to_be_bytes().to_vec();
-                    shares.extend([0, 1, 0]);
+                    let mut shares = Vec::new();
+                    if let Some(grease) = grease {
+                        shares.extend(grease.group.to_be_bytes());
+                        shares.extend([0, 1, 0]);
+                    }
                     shares.extend(own.extension(*typ)?.get(2..)?);
                     with_u16_len(&shares)
                 }
-                Body::GreaseEch => grease_ech()?,
+                Body::GreaseEch(ech) => ech.encode()?,
             };
             extensions.push((*typ, body));
         }
-        extensions.shuffle(&mut rand::rng());
-        extensions.insert(0, (grease.first_extension, Vec::new()));
-        extensions.push((grease.last_extension, vec![0]));
+        if let Some(grease) = grease {
+            extensions.shuffle(&mut rand::rng());
+            extensions.insert(0, (grease.first_extension, Vec::new()));
+            extensions.push((grease.last_extension, vec![0]));
+        }
 
         let mut out = own.prefix.to_vec();
-        out.extend(with_u16_len(&u16s(grease.cipher_suite, self.cipher_suites)));
+        out.extend(with_u16_len(&u16s(
+            grease.map(|g| g.cipher_suite),
+            self.cipher_suites,
+        )));
         out.extend(own.compression_methods);
         let mut encoded = Vec::with_capacity(2048);
         for (typ, body) in extensions {
@@ -130,25 +155,31 @@ impl Profile {
     }
 }
 
-/// An `encrypted_client_hello` extension with no key behind it, as BoringSSL
-/// sends when the server has published none.
-fn grease_ech() -> Option<Vec<u8>> {
-    let mut rng = rand::rng();
-    // Outer hello; HKDF-SHA256 with AES-128-GCM.
-    let mut body = vec![0, 0, 1, 0, 1, rng.random()];
-    // A real public key: random bytes would show in the bit X25519 leaves clear.
-    let enc = agreement::PrivateKey::generate(&agreement::X25519)
-        .and_then(|key| key.compute_public_key())
-        .ok()?;
-    body.extend(with_u16_len(enc.as_ref()));
-    let mut payload = vec![0; *[144, 176, 208, 240].choose(&mut rng)?];
-    rng.fill(payload.as_mut_slice());
-    body.extend(with_u16_len(&payload));
-    Some(body)
+impl GreaseEch {
+    fn encode(&self) -> Option<Vec<u8>> {
+        let mut rng = rand::rng();
+        // Outer hello, then HKDF-SHA256.
+        let mut body = vec![0, 0, 1];
+        body.extend(self.aeads.choose(&mut rng)?.to_be_bytes());
+        body.push(rng.random());
+        let mut enc = [0; 32];
+        if self.real_public_key {
+            let key = agreement::PrivateKey::generate(&agreement::X25519).ok()?;
+            enc.copy_from_slice(key.compute_public_key().ok()?.as_ref());
+        } else {
+            rng.fill(&mut enc);
+        }
+        body.extend(with_u16_len(&enc));
+        let mut payload = vec![0; *self.payload_lens.choose(&mut rng)?];
+        rng.fill(payload.as_mut_slice());
+        body.extend(with_u16_len(&payload));
+        Some(body)
+    }
 }
 
-fn u16s(first: u16, rest: &[u16]) -> Vec<u8> {
-    std::iter::once(&first)
+fn u16s(first: Option<u16>, rest: &[u16]) -> Vec<u8> {
+    first
+        .iter()
         .chain(rest)
         .flat_map(|value| value.to_be_bytes())
         .collect()

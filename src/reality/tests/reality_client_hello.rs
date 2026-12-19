@@ -16,10 +16,12 @@ use crate::reality::{
     decode_mldsa65_verify, generate_mldsa65_keypair, mldsa65_signing_key,
 };
 
-fn chrome_configs() -> (RealityClientConfig, RealityServerConfig) {
+const BROWSERS: [ClientHello; 2] = [ClientHello::Chrome, ClientHello::Firefox];
+
+fn browser_configs(browser: ClientHello) -> (RealityClientConfig, RealityServerConfig) {
     let (mut client, mut server) = configs(CipherSuite::AES_128_GCM_SHA256);
     client.cipher_suites.clear();
-    client.client_hello = ClientHello::Chrome;
+    client.client_hello = browser;
     server.cipher_suites = DEFAULT_CIPHER_SUITES.to_vec();
     (client, server)
 }
@@ -31,7 +33,13 @@ fn hello_of(client: &mut TlsConnection) -> Vec<u8> {
 }
 
 #[test]
-fn chrome_completes_for_every_target_selection_and_mldsa() {
+fn browsers_complete_for_every_target_selection_and_mldsa() {
+    for browser in BROWSERS {
+        completes_for_every_target_selection_and_mldsa(browser);
+    }
+}
+
+fn completes_for_every_target_selection_and_mldsa(browser: ClientHello) {
     let (seed, verify) = generate_mldsa65_keypair().unwrap();
     for &cipher in DEFAULT_CIPHER_SUITES {
         for group in [RealityGroup::X25519MlKem768, RealityGroup::X25519] {
@@ -40,7 +48,7 @@ fn chrome_completes_for_every_target_selection_and_mldsa() {
                 (true, target_records),
                 (true, separate_target_records),
             ] {
-                let (mut cc, mut sc) = chrome_configs();
+                let (mut cc, mut sc) = browser_configs(browser);
                 if signed {
                     sc.mldsa65_key = Some(mldsa65_signing_key(&seed).unwrap());
                     cc.mldsa65_verify = Some(decode_mldsa65_verify(&verify).unwrap());
@@ -76,7 +84,7 @@ fn chrome_completes_for_every_target_selection_and_mldsa() {
 
 #[test]
 fn authentication_uses_the_standalone_x25519_share() {
-    let (cc, sc) = chrome_configs();
+    let (cc, sc) = browser_configs(ClientHello::Chrome);
     let hello = hello_of(&mut cc.create_connection().unwrap());
     let shares = extract_client_key_shares(&hello).unwrap();
     let standalone = shares.x25519.unwrap();
@@ -152,14 +160,19 @@ fn cover_answer(mut server: rustls::ServerConnection, hello: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn genuine_cover_certificate_never_authenticates_chrome() {
-    for compressed in [false, true] {
+fn genuine_cover_certificate_never_authenticates_browsers() {
+    use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519MLKEM768};
+    for (browser, group, compressed) in [
+        (ClientHello::Chrome, X25519MLKEM768, false),
+        (ClientHello::Chrome, X25519MLKEM768, true),
+        (ClientHello::Firefox, X25519MLKEM768, false),
+        (ClientHello::Firefox, X25519MLKEM768, true),
+        // Only Firefox sends this share, and only the cover site can use it.
+        (ClientHello::Firefox, SECP256R1, false),
+    ] {
         let compressor: &'static StoredBrotli = Box::leak(Box::default());
-        let server = cover_server(
-            vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
-            compressed.then_some(compressor),
-        );
-        let mut client = chrome_configs().0.create_connection().unwrap();
+        let server = cover_server(vec![group], compressed.then_some(compressor));
+        let mut client = browser_configs(browser).0.create_connection().unwrap();
         let answer = cover_answer(server, &hello_of(&mut client));
         assert_eq!(
             compressor.0.load(Ordering::Relaxed),
@@ -176,12 +189,14 @@ fn genuine_cover_certificate_never_authenticates_chrome() {
 
 #[test]
 fn hello_retry_is_unsupported() {
-    let server = cover_server(vec![rustls::crypto::aws_lc_rs::kx_group::SECP384R1], None);
-    let mut client = chrome_configs().0.create_connection().unwrap();
-    let answer = cover_answer(server, &hello_of(&mut client));
-    assert_eq!(
-        client.feed(&answer).unwrap_err().kind(),
-        io::ErrorKind::Unsupported
-    );
-    assert!(client.is_handshaking() && !client.wants_write());
+    for browser in BROWSERS {
+        let server = cover_server(vec![rustls::crypto::aws_lc_rs::kx_group::SECP384R1], None);
+        let mut client = browser_configs(browser).0.create_connection().unwrap();
+        let answer = cover_answer(server, &hello_of(&mut client));
+        assert_eq!(
+            client.feed(&answer).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(client.is_handshaking() && !client.wants_write());
+    }
 }

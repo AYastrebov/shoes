@@ -623,8 +623,8 @@ consumers after re-resolution.
   and subsequent key-share changes at the next rebase. The macOS Notify,
   Android parking_lot and curve25519-dalek constraints above still apply.
   JNI 0.22.5 requires windows-link 0.100 while ipconfig requires 0.101.
-- brotli-decompressor 6 decompresses the certificates that the Chrome
-  ClientHello offers to accept. Keep it separate from rustls's `brotli` feature,
+- brotli-decompressor 6 decompresses the certificates that the browser
+  ClientHellos offer to accept; flate2 and ruzstd cover Firefox's other formats. Keep it separate from rustls's `brotli` feature,
   which also adds the compressor.
 - Go 1.27.5 builds the existing peers with new binary cache keys. Coverage
   uses cargo-llvm-cov 0.9.4. The Rust toolchain action and action-gh-release

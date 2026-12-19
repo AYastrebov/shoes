@@ -5,11 +5,27 @@ use rustls::client::ClientHelloShaper;
 use rustls::compress::CertDecompressor;
 
 use super::profile::Hello;
-use super::{ClientHello, chrome, decompress};
+use super::{ClientHello, chrome, decompress, firefox};
 
 /// Sent by Chromium 159.0.8154.58 (Fedora) to www.example.com.
-const CAPTURE: &[u8] = include_bytes!("testdata/chromium-159.0.8154.58-linux.bin");
-const JA4: &str = "t13d1517h2_8daaf6152771_cb7bf5808d99";
+const CHROME: &[u8] = include_bytes!("testdata/chromium-159.0.8154.58-linux.bin");
+/// Sent by Firefox 162.0 (Fedora) to www.mozilla.org.
+const FIREFOX: &[u8] = include_bytes!("testdata/firefox-162.0-linux.bin");
+/// Profile, capture, its JA4 and its server name.
+const BROWSERS: [(ClientHello, &[u8], &str, &str); 2] = [
+    (
+        ClientHello::Chrome,
+        CHROME,
+        "t13d1517h2_8daaf6152771_cb7bf5808d99",
+        "www.example.com",
+    ),
+    (
+        ClientHello::Firefox,
+        FIREFOX,
+        "t13d1517h2_8daaf6152771_3e9721a6796e",
+        "www.mozilla.org",
+    ),
+];
 
 fn grease(value: u16) -> bool {
     value & 0x0f0f == 0x0a0a && value >> 8 == value & 0xff
@@ -89,11 +105,14 @@ fn ja4(hello: &Hello<'_>) -> String {
 struct Shape {
     cipher_suites: Vec<u16>,
     compression_methods: Vec<u8>,
+    /// Empty if the browser shuffles them.
+    order: Vec<u16>,
     extensions: BTreeMap<u16, Vec<u8>>,
 }
 
 impl Shape {
-    fn of(hello: &Hello<'_>) -> Self {
+    fn of(browser: ClientHello, hello: &Hello<'_>) -> Self {
+        let chrome = browser == ClientHello::Chrome;
         let mask = |values: Vec<u16>| -> Vec<u8> {
             values
                 .into_iter()
@@ -101,14 +120,13 @@ impl Shape {
                 .flat_map(u16::to_be_bytes)
                 .collect()
         };
-        let (first, last) = (
-            hello.extensions.first().unwrap(),
-            hello.extensions.last().unwrap(),
-        );
-        assert!(grease(first.0) && first.1.is_empty());
-        assert!(grease(last.0) && last.1 == [0]);
-        assert_ne!(first.0, last.0);
-        let inner = &hello.extensions[1..hello.extensions.len() - 1];
+        let mut inner = hello.extensions.as_slice();
+        if let ([first, rest @ .., last], true) = (inner, chrome) {
+            assert!(grease(first.0) && first.1.is_empty());
+            assert!(grease(last.0) && last.1 == [0]);
+            assert_ne!(first.0, last.0);
+            inner = rest;
+        }
         let extensions: BTreeMap<_, _> = inner
             .iter()
             .map(|&(typ, body)| {
@@ -121,11 +139,17 @@ impl Shape {
                         .flat_map(|(group, share)| mask(vec![group, share.len() as u16]))
                         .collect(),
                     65037 => {
-                        assert_eq!(&body[..5], [0, 0, 1, 0, 1]);
+                        assert_eq!(&body[..4], [0, 0, 1, 0]);
                         assert_eq!(&body[6..8], [0, 32]);
-                        assert_eq!(body[39] & 0x80, 0, "not an X25519 public key");
                         let payload = u16::from_be_bytes([body[40], body[41]]);
-                        assert!([144, 176, 208, 240].contains(&payload));
+                        if chrome {
+                            assert_eq!(body[4], 1);
+                            assert_eq!(body[39] & 0x80, 0, "not an X25519 public key");
+                            assert!([144, 176, 208, 240].contains(&payload));
+                        } else {
+                            assert!([1, 3].contains(&body[4]));
+                            assert_eq!(payload, 240);
+                        }
                         assert_eq!(body.len(), 42 + usize::from(payload));
                         Vec::new()
                     }
@@ -135,17 +159,24 @@ impl Shape {
             })
             .collect();
         assert_eq!(extensions.len(), inner.len(), "duplicate extension");
-        let ciphers = u16s(hello.cipher_suites);
-        assert!(grease(ciphers[0]));
+        let mut ciphers = u16s(hello.cipher_suites);
+        if chrome {
+            assert!(grease(ciphers.remove(0)));
+        }
+        assert!(!ciphers.iter().copied().any(grease));
         Self {
-            cipher_suites: ciphers[1..].to_vec(),
+            cipher_suites: ciphers,
+            order: match chrome {
+                true => Vec::new(),
+                false => inner.iter().map(|(typ, _)| *typ).collect(),
+            },
             compression_methods: hello.compression_methods.to_vec(),
             extensions,
         }
     }
 }
 
-fn reality_hello() -> Vec<u8> {
+fn reality_hello(browser: ClientHello, server_name: &'static str) -> Vec<u8> {
     let mut client = crate::reality::RealityClientConfig {
         mldsa65_verify: None,
         public_key: {
@@ -154,15 +185,15 @@ fn reality_hello() -> Vec<u8> {
             base_point
         },
         short_id: [1; 8],
-        server_name: "www.example.com".try_into().unwrap(),
+        server_name: server_name.try_into().unwrap(),
         cipher_suites: Vec::new(),
-        client_hello: ClientHello::Chrome,
+        client_hello: browser,
     }
     .create_connection()
     .unwrap();
     let mut wire = Vec::new();
     client.write_tls(&mut wire).unwrap();
-    // Chrome sends the first record as TLS 1.0.
+    // Browsers send the first record as TLS 1.0.
     assert_eq!(wire[..3], [22, 3, 1]);
     assert_eq!(
         usize::from(u16::from_be_bytes([wire[3], wire[4]])),
@@ -172,16 +203,18 @@ fn reality_hello() -> Vec<u8> {
 }
 
 #[test]
-fn chrome_matches_the_captured_browser() {
-    let captured = Hello::parse(CAPTURE).unwrap();
-    assert_eq!(ja4(&captured), JA4);
-    for _ in 0..50 {
-        let bytes = reality_hello();
-        let hello = Hello::parse(&bytes).unwrap();
-        assert_eq!(ja4(&hello), JA4);
-        assert_eq!(Shape::of(&hello), Shape::of(&captured));
-        assert_eq!(hello.prefix.len(), captured.prefix.len());
-        assert_eq!(hello.extension(0), captured.extension(0));
+fn profiles_match_the_captured_browsers() {
+    for (browser, capture, expected, server_name) in BROWSERS {
+        let captured = Hello::parse(capture).unwrap();
+        assert_eq!(ja4(&captured), expected);
+        for _ in 0..50 {
+            let bytes = reality_hello(browser, server_name);
+            let hello = Hello::parse(&bytes).unwrap();
+            assert_eq!(ja4(&hello), expected);
+            assert_eq!(Shape::of(browser, &hello), Shape::of(browser, &captured));
+            assert_eq!(hello.prefix.len(), captured.prefix.len());
+            assert_eq!(hello.extension(0), captured.extension(0));
+        }
     }
 }
 
@@ -194,7 +227,7 @@ fn chrome_varies_what_the_browser_varies() {
     let mut public_keys = BTreeSet::new();
     const HELLOS: usize = 200;
     for _ in 0..HELLOS {
-        let bytes = reality_hello();
+        let bytes = reality_hello(ClientHello::Chrome, "www.example.com");
         let hello = Hello::parse(&bytes).unwrap();
         let order: Vec<u16> = hello.extensions.iter().map(|(typ, _)| *typ).collect();
         first_types.insert(order[1]);
@@ -227,57 +260,96 @@ fn chrome_varies_what_the_browser_varies() {
 }
 
 #[test]
-fn chrome_refuses_a_second_hello() {
-    let profile = &chrome::PROFILE;
-    assert!(profile.shape(CAPTURE, None).is_ok());
-    assert!(profile.shape(CAPTURE, Some(CAPTURE)).is_err());
-    for len in [0, 38, 70, 100, CAPTURE.len() - 1] {
-        assert!(profile.shape(&CAPTURE[..len], None).is_err());
+fn firefox_varies_what_the_browser_varies() {
+    let mut aeads = [0; 2];
+    let mut top_bits = [0; 2];
+    const HELLOS: usize = 200;
+    for _ in 0..HELLOS {
+        let bytes = reality_hello(ClientHello::Firefox, "www.mozilla.org");
+        let hello = Hello::parse(&bytes).unwrap();
+        assert!(!hello.extensions.iter().any(|(typ, _)| grease(*typ)));
+        let shares = key_shares(&hello);
+        let groups: Vec<u16> = shares.iter().map(|(group, _)| *group).collect();
+        assert_eq!(groups, [0x11ec, 0x001d, 0x0017]);
+        // Firefox repeats the hybrid's X25519 key; its P-256 point is uncompressed.
+        assert_eq!(shares[0].1[1184..], shares[1].1);
+        assert_eq!((shares[2].1.len(), shares[2].1[0]), (65, 4));
+        let ech = hello.extension(65037).unwrap();
+        aeads[usize::from(ech[4] == 3)] += 1;
+        top_bits[usize::from(ech[39] >> 7)] += 1;
+    }
+    // Even chances: 50 of 200 is seven standard deviations away.
+    for counts in [aeads, top_bits] {
+        assert!(counts.iter().all(|count| *count > 50), "{counts:?}");
     }
 }
 
 #[test]
-fn brotli_output_must_have_the_declared_length() {
-    // An uncompressed meta-block holding "hello", then the empty last one.
-    let compressed = b"\x0b\x02\x80hello\x03";
-    let mut exact = [0; 5];
-    decompress::Brotli
-        .decompress(compressed, &mut exact)
-        .unwrap();
-    assert_eq!(&exact, b"hello");
-    for len in [0, 4, 6] {
+fn browsers_refuse_a_second_hello() {
+    for profile in [&chrome::PROFILE, &firefox::PROFILE] {
+        assert!(profile.shape(CHROME, None).is_ok());
+        assert!(profile.shape(CHROME, Some(CHROME)).is_err());
+        for len in [0, 38, 70, 100, CHROME.len() - 1] {
+            assert!(profile.shape(&CHROME[..len], None).is_err());
+        }
+    }
+}
+
+#[test]
+fn decompressed_output_must_have_the_declared_length() {
+    let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut zlib, b"hello").unwrap();
+    let zlib = zlib.finish().unwrap();
+    let cases: [(&dyn CertDecompressor, &[u8]); 3] = [
+        (&decompress::Zlib, &zlib),
+        // An uncompressed meta-block, then the empty last one.
+        (&decompress::Brotli, b"\x0b\x02\x80hello\x03"),
+        // A single-segment frame of five bytes with one raw, last block.
+        (
+            &decompress::Zstd,
+            b"\x28\xb5\x2f\xfd\x20\x05\x29\x00\x00hello",
+        ),
+    ];
+    for (decompressor, compressed) in cases {
+        let mut exact = [0; 5];
+        decompressor.decompress(compressed, &mut exact).unwrap();
+        assert_eq!(&exact, b"hello");
+        for len in [0, 4, 6] {
+            let mut wrong = vec![0; len];
+            assert!(decompressor.decompress(compressed, &mut wrong).is_err());
+        }
         assert!(
-            decompress::Brotli
-                .decompress(compressed, &mut vec![0; len])
+            decompressor
+                .decompress(&compressed[..4], &mut exact)
                 .is_err()
         );
+        assert!(decompressor.decompress(b"", &mut exact).is_err());
     }
-    assert!(
-        decompress::Brotli
-            .decompress(&compressed[..4], &mut exact)
-            .is_err()
-    );
 }
 
 #[test]
 fn every_offered_decompressor_matches_the_profile() {
-    let offered: Vec<u16> = ClientHello::Chrome
-        .cert_decompressors()
-        .iter()
-        .map(|decompressor| u16::from(decompressor.algorithm()))
-        .collect();
-    let captured = Hello::parse(CAPTURE).unwrap();
-    assert_eq!(offered, u16s(&captured.extension(27).unwrap()[1..]));
+    for (browser, capture, ..) in BROWSERS {
+        let offered: Vec<u16> = browser
+            .cert_decompressors()
+            .iter()
+            .map(|decompressor| u16::from(decompressor.algorithm()))
+            .collect();
+        let captured = Hello::parse(capture).unwrap();
+        assert_eq!(offered, u16s(&captured.extension(27).unwrap()[1..]));
+    }
 }
 
 #[test]
 fn reality_defaults_to_chrome_unless_ciphers_are_set() {
-    use ClientHello::{Chrome, Rustls};
+    use ClientHello::{Chrome, Firefox, Rustls};
     for (configured, ciphers, expected) in [
         (None, false, Some(Chrome)),
         (None, true, Some(Rustls)),
         (Some(Chrome), false, Some(Chrome)),
         (Some(Chrome), true, None),
+        (Some(Firefox), false, Some(Firefox)),
+        (Some(Firefox), true, None),
         (Some(Rustls), false, Some(Rustls)),
         (Some(Rustls), true, Some(Rustls)),
     ] {
