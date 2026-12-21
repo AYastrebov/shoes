@@ -462,9 +462,10 @@ async fn delay_tests_beyond_the_probe_limit_wait_instead_of_failing() {
         for _ in 0..16 {
             held.push(stalled.accept().await.unwrap());
         }
-        delay("west", 5000).await
+        // Keep the sockets open: closing them would end the last stalled probes early.
+        (delay("west", 5000).await, held)
     };
-    let (slow, (status, body)) =
+    let (slow, ((status, body), _held)) =
         timeout(Duration::from_secs(10), futures::future::join(slow, queued))
             .await
             .unwrap();
