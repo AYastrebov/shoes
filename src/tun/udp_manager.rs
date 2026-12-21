@@ -337,9 +337,12 @@ async fn session_task(
     debug!("[TunUdpSession {}] Starting", peer_addr);
 
     let mut destinations: HashMap<NetLocation, DestinationEntry> = HashMap::new();
+    // Flows whose route waits for the rest of a QUIC ClientHello.
+    let mut probing: HashMap<NetLocation, Probing> = HashMap::new();
     let mut cleanup_interval = interval(Duration::from_secs(30));
 
     loop {
+        let probe_deadline = probing.values().map(|pending| pending.deadline).min();
         tokio::select! {
             packet = rx.recv() => {
                 let Some((dest_addr, packet)) = packet else {
@@ -348,6 +351,22 @@ async fn session_task(
                 };
 
                 let dest = socket_addr_to_net_location(dest_addr);
+
+                if let Some(pending) = probing.get_mut(&dest) {
+                    pending.probe.feed(&packet.payload);
+                    pending.packets.push(packet);
+                    if !pending.probe.needs_more(&proxy_selector) {
+                        let pending = probing.remove(&dest).unwrap();
+                        let opened = open_destination(
+                            peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                        )
+                        .await;
+                        if let Some(entry) = opened {
+                            destinations.insert(dest, entry);
+                        }
+                    }
+                    continue;
+                }
 
                 // Remove dead destination entry so we recreate below
                 if let Some(entry) = destinations.get(&dest)
@@ -361,51 +380,45 @@ async fn session_task(
                 }
 
                 if !destinations.contains_key(&dest) {
-                    if destinations_per_session.is_some_and(|limit| destinations.len() >= limit) {
+                    if destinations_per_session
+                        .is_some_and(|limit| destinations.len() + probing.len() >= limit)
+                    {
                         continue;
                     }
                     let Some(permit) = destination_slots.acquire(1) else {
                         continue;
                     };
-                    let setup = tokio::time::timeout(
-                        WRITE_TIMEOUT,
-                        crate::routing::ingress::connect_udp_packet(
-                            &proxy_selector, dest.clone(), &resolver, Some(peer_addr), &packet.payload,
-                        ),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(io::Error::new(io::ErrorKind::TimedOut, "TUN UDP setup timed out"))
-                    });
-                    let stream = match setup {
-                        Ok(stream) => stream,
+                    let probe = match crate::routing::ingress::PacketProbe::new(
+                        &proxy_selector, dest.clone(), &packet.payload,
+                    ) {
+                        Ok(probe) => probe,
                         Err(e) => {
                             debug!(
-                                "[TunUdpSession {}] Failed to connect to {}: {}",
+                                "[TunUdpSession {}] Cannot prepare {}: {}",
                                 peer_addr, dest, e
                             );
                             continue;
                         }
                     };
-                    let Some(source_addr) = dest.to_socket_addr_nonblocking() else {
-                        continue;
-                    };
-
-                    let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
-                    let handle = crate::network_tasks::spawn(destination_task(
-                        peer_addr,
-                        source_addr,
-                        stream,
-                        write_rx,
-                        response_tx.clone(),
+                    let waits = probe.needs_more(&proxy_selector);
+                    let pending = Probing {
+                        probe,
+                        packets: vec![packet],
+                        deadline: Instant::now() + crate::sniff::SNIFF_TIMEOUT,
                         permit,
-                    ));
-
-                    debug!(
-                        "[TunUdpSession {}] Created destination task for {}",
-                        peer_addr, dest
-                    );
-                    destinations.insert(dest.clone(), DestinationEntry { write_tx, handle });
+                    };
+                    if waits {
+                        probing.insert(dest, pending);
+                        continue;
+                    }
+                    let opened = open_destination(
+                        peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                    )
+                    .await;
+                    if let Some(entry) = opened {
+                        destinations.insert(dest, entry);
+                    }
+                    continue;
                 }
 
                 // Forward payload to destination task. Uses try_send to avoid
@@ -425,6 +438,28 @@ async fn session_task(
                             peer_addr, dest
                         );
                         destinations.remove(&dest);
+                    }
+                }
+            }
+
+            // Route flows whose ClientHello did not complete in time.
+            _ = tokio::time::sleep_until(probe_deadline.unwrap_or_else(Instant::now)),
+                if probe_deadline.is_some() =>
+            {
+                let now = Instant::now();
+                let expired: Vec<NetLocation> = probing
+                    .iter()
+                    .filter(|(_, pending)| pending.deadline <= now)
+                    .map(|(dest, _)| dest.clone())
+                    .collect();
+                for dest in expired {
+                    let pending = probing.remove(&dest).unwrap();
+                    let opened = open_destination(
+                        peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                    )
+                    .await;
+                    if let Some(entry) = opened {
+                        destinations.insert(dest, entry);
                     }
                 }
             }
@@ -449,6 +484,73 @@ async fn session_task(
     // DestinationEntry::Drop. This also fires when the session is
     // abort-cancelled, since tokio drops task locals on cancellation.
     debug!("[TunUdpSession {}] Stopping", peer_addr);
+}
+
+/// A new flow and the datagrams held while its route is decided.
+struct Probing {
+    probe: crate::routing::ingress::PacketProbe,
+    packets: Vec<QueuedPacket>,
+    deadline: Instant,
+    permit: BudgetPermit,
+}
+
+/// Routes a new flow, starts its destination task and hands over the held datagrams.
+async fn open_destination(
+    peer_addr: SocketAddr,
+    dest: &NetLocation,
+    pending: Probing,
+    proxy_selector: &Arc<ClientProxySelector>,
+    resolver: &Arc<dyn Resolver>,
+    response_tx: &mpsc::Sender<UdpMessage>,
+) -> Option<DestinationEntry> {
+    let Probing {
+        probe,
+        packets,
+        permit,
+        ..
+    } = pending;
+    let setup = tokio::time::timeout(
+        WRITE_TIMEOUT,
+        probe.connect(proxy_selector, resolver, Some(peer_addr)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "TUN UDP setup timed out",
+        ))
+    });
+    let stream = match setup {
+        Ok(stream) => stream,
+        Err(e) => {
+            debug!(
+                "[TunUdpSession {}] Failed to connect to {}: {}",
+                peer_addr, dest, e
+            );
+            return None;
+        }
+    };
+    let source_addr = dest.to_socket_addr_nonblocking()?;
+
+    let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
+    let handle = crate::network_tasks::spawn(destination_task(
+        peer_addr,
+        source_addr,
+        stream,
+        write_rx,
+        response_tx.clone(),
+        permit,
+    ));
+
+    debug!(
+        "[TunUdpSession {}] Created destination task for {}",
+        peer_addr, dest
+    );
+    // The fresh queue holds more than a probe retains.
+    for packet in packets {
+        let _ = write_tx.try_send(packet);
+    }
+    Some(DestinationEntry { write_tx, handle })
 }
 
 /// Per-destination task. Owns the proxy stream exclusively, handling both

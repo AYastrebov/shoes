@@ -227,6 +227,19 @@ mod tests {
             predicate.evaluate_with_traffic(None, None, 1, Some(Traffic::UDP)),
             Outcome::Match
         );
+        let quic = compiler
+            .compile(Expression::from_config(json!({"protocol": "quic"})).unwrap())
+            .unwrap();
+        let mut traffic = Traffic::UDP;
+        assert_eq!(
+            quic.evaluate_with_traffic(None, None, 443, Some(traffic)),
+            Outcome::Miss
+        );
+        traffic.protocol = Some(Protocol::Quic);
+        assert_eq!(
+            quic.evaluate_with_traffic(None, None, 443, Some(traffic)),
+            Outcome::Match
+        );
         for value in [
             json!({"network": "quic"}),
             json!({"protocol": "webrtc"}),

@@ -7,6 +7,7 @@ use crate::client_proxy_chain::ClientChainGroup;
 use crate::client_proxy_selector::{ClientProxySelector, ConnectDecision, IngressTarget};
 use crate::control::connection_notes::{self, Phase};
 use crate::resolver::{Resolver, resolve_location};
+use crate::sniff::udp::FlowProbe;
 
 mod peek;
 pub(crate) use peek::PeekMessageStream;
@@ -26,7 +27,7 @@ impl PreparedUdp {
     }
 
     pub(crate) fn needs_sniff(&self, selector: &ClientProxySelector) -> bool {
-        selector.has_protocol_rules() && matches!(self.target, IngressTarget::Forward(_))
+        wants_probe(selector, &self.target)
     }
 
     pub(crate) async fn route<'a, S: AsyncMessageStream>(
@@ -36,26 +37,88 @@ impl PreparedUdp {
         resolver: &Arc<dyn Resolver>,
     ) -> io::Result<UdpRoute<'a>> {
         if self.needs_sniff(selector)
-            && let IngressTarget::Forward(target) = &mut self.target
+            && let Some(probe) = inbound.peek().await?
         {
-            target.traffic.protocol = inbound.peek().await?;
+            apply_probe(selector, &mut self.target, probe);
         }
         route_prepared_udp(selector, self.target, resolver, false).await
     }
 }
 
+fn wants_probe(selector: &ClientProxySelector, target: &IngressTarget) -> bool {
+    matches!(target, IngressTarget::Forward(target)
+        if selector.has_protocol_rules() || selector.should_sniff(target))
+}
+
+fn apply_probe(selector: &ClientProxySelector, target: &mut IngressTarget, probe: FlowProbe) {
+    if let IngressTarget::Forward(target) = target {
+        target.traffic.protocol = probe.protocol();
+        if selector.should_sniff(target) {
+            target.sniffed_host = probe.into_hostname();
+        }
+    }
+}
+
+/// Classifies a flow from its first datagram alone.
 pub(crate) fn classify_target(
     selector: &ClientProxySelector,
     target: &mut IngressTarget,
     packet: &[u8],
 ) {
-    if selector.has_protocol_rules()
-        && let IngressTarget::Forward(target) = target
-    {
-        target.traffic.protocol = crate::sniff::udp::classify(packet);
+    if wants_probe(selector, target) {
+        apply_probe(selector, target, FlowProbe::new(packet));
     }
 }
 
+/// A UDP flow whose route can wait for further datagrams.
+///
+/// Only a QUIC ClientHello that continues past the first datagram keeps the
+/// probe open, and only when a hostname rule could use its server name.
+pub(crate) struct PacketProbe {
+    target: IngressTarget,
+    probe: Option<FlowProbe>,
+}
+
+impl PacketProbe {
+    pub(crate) fn new(
+        selector: &ClientProxySelector,
+        destination: NetLocation,
+        packet: &[u8],
+    ) -> io::Result<Self> {
+        let target = selector.prepare(destination.into())?;
+        let probe = wants_probe(selector, &target).then(|| FlowProbe::new(packet));
+        Ok(Self { target, probe })
+    }
+
+    pub(crate) fn needs_more(&self, selector: &ClientProxySelector) -> bool {
+        self.probe.as_ref().is_some_and(FlowProbe::needs_more)
+            && matches!(&self.target, IngressTarget::Forward(target) if selector.should_sniff(target))
+    }
+
+    pub(crate) fn feed(&mut self, packet: &[u8]) {
+        if let Some(probe) = &mut self.probe {
+            probe.feed(packet);
+        }
+    }
+
+    pub(crate) async fn connect(
+        mut self,
+        selector: &ClientProxySelector,
+        resolver: &Arc<dyn Resolver>,
+        source: Option<std::net::SocketAddr>,
+    ) -> io::Result<Box<dyn AsyncMessageStream>> {
+        if let Some(probe) = self.probe.take() {
+            apply_probe(selector, &mut self.target, probe);
+        }
+        Ok(
+            connect_prepared_udp(selector, self.target, resolver, false, source)
+                .await?
+                .stream,
+        )
+    }
+}
+
+#[cfg(test)]
 pub(crate) async fn connect_udp_packet(
     selector: &ClientProxySelector,
     destination: NetLocation,
@@ -63,13 +126,9 @@ pub(crate) async fn connect_udp_packet(
     source: Option<std::net::SocketAddr>,
     packet: &[u8],
 ) -> io::Result<Box<dyn AsyncMessageStream>> {
-    let mut target = selector.prepare(destination.into())?;
-    classify_target(selector, &mut target, packet);
-    Ok(
-        connect_prepared_udp(selector, target, resolver, false, source)
-            .await?
-            .stream,
-    )
+    PacketProbe::new(selector, destination, packet)?
+        .connect(selector, resolver, source)
+        .await
 }
 
 pub(crate) struct UdpSetup {
@@ -195,15 +254,24 @@ async fn route_prepared_udp<'a>(
             target
         }
     };
+    let mut target = target;
+    let hostname = target.sniffed_host.take();
     let mut info = if selector.tracks_flows() {
-        target.flow_info()
+        let mut info = target.flow_info();
+        info.sniff_host = hostname.clone();
+        info
     } else {
         Default::default()
     };
     info.notes = selector.start_notes();
     let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Routing);
     let routed = selector
-        .judge_prepared_with_notes(target, None, &resolver, info.notes.as_deref())
+        .judge_prepared_with_notes(
+            target,
+            hostname.as_deref(),
+            &resolver,
+            info.notes.as_deref(),
+        )
         .await?;
     match routed.decision {
         ConnectDecision::Allow {

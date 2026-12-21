@@ -679,3 +679,117 @@ async fn restored_target_is_frozen_and_override_to_53_does_not_reintercept() {
         io::ErrorKind::NotFound
     );
 }
+
+#[tokio::test]
+async fn quic_server_name_and_label_reach_udp_rules() {
+    use crate::control::catalog::RuleDescription;
+    use crate::control::flows::{FlowContext, FlowRegistry};
+    use tokio::io::AsyncWriteExt;
+    let resolver: Arc<dyn Resolver> = Arc::new(RealDns);
+    let named = NetLocation::from_str("127.0.0.1:1001", None).unwrap();
+    let labelled = NetLocation::from_str("127.0.0.1:1002", None).unwrap();
+    let fallback = NetLocation::from_str("127.0.0.1:1003", None).unwrap();
+    let hello = crate::sniff::quic::tests::single_hello();
+    let (partial, _) = crate::sniff::quic::tests::split_hello();
+    let literal = NetLocation::from_str("192.0.2.1:443", None).unwrap();
+    let supplied = NetLocation::from_str("other.example:443", None).unwrap();
+    // (sniff, protocol rule, target, datagram) -> (route, sniffed host, label)
+    for (sniff, protocol_rule, original, packet, route, host, label) in [
+        (
+            true,
+            false,
+            &literal,
+            &hello,
+            &named,
+            "sniff.example",
+            "quic",
+        ),
+        (
+            true,
+            true,
+            &literal,
+            &hello,
+            &named,
+            "sniff.example",
+            "quic",
+        ),
+        // Hostname inspection stays opt-in; the label alone still routes.
+        (false, true, &literal, &hello, &labelled, "", "quic"),
+        (false, false, &literal, &hello, &fallback, "", ""),
+        // A supplied hostname is never replaced by a sniffed one.
+        (true, false, &supplied, &hello, &fallback, "", ""),
+        (true, true, &supplied, &hello, &labelled, "", "quic"),
+        // One datagram of a longer hello is QUIC without a name.
+        (true, true, &literal, &partial, &labelled, "", "quic"),
+        (true, false, &literal, &partial, &fallback, "", "quic"),
+        (true, true, &literal, &b"plain".to_vec(), &fallback, "", ""),
+    ] {
+        for fixed in [false, true] {
+            let registry = Arc::new(FlowRegistry::new(true));
+            let rule = |condition, destination: &NetLocation| {
+                let group = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone())
+                    .with_description(Some(Arc::new(RuleDescription {
+                        payload: "traffic".into(),
+                        proxy: "DIRECT".into(),
+                        context: Some(Arc::new(FlowContext {
+                            registry: registry.clone(),
+                            generation: 1,
+                            inbound: "test".into(),
+                            scope: "root".into(),
+                            protocol: "Socks5".into(),
+                        })),
+                    })));
+                ConnectRule::compiled(
+                    Compiler::default().compile(condition).unwrap(),
+                    false,
+                    ConnectAction::new_allow(Some(destination.clone()), group),
+                )
+            };
+            let mut rules = vec![rule(
+                Expression::DomainSuffix(vec!["sniff.example".into()]),
+                &named,
+            )];
+            if protocol_rule {
+                rules.push(rule(Expression::Protocol(vec![Protocol::Quic]), &labelled));
+            }
+            rules.push(rule(Expression::AnyDestination(true), &fallback));
+            let selector = ClientProxySelector::new(rules).with_sniff(sniff);
+            let stream = if fixed {
+                let (mut peer, inbound) = tokio::io::duplex(4096);
+                peer.write_all(&PacketMode::Fixed.packet(original, packet))
+                    .await
+                    .unwrap();
+                let mut inbound =
+                    PeekMessageStream::new(crate::vless::VlessMessageStream::new(inbound));
+                PreparedUdp::new(&selector, original.clone())
+                    .unwrap()
+                    .route(&mut inbound, &selector, &resolver)
+                    .await
+                    .unwrap()
+                    .connect(&resolver)
+                    .await
+                    .unwrap()
+                    .stream
+            } else {
+                connect_udp_packet(&selector, original.clone(), &resolver, None, packet)
+                    .await
+                    .unwrap()
+            };
+            let case =
+                format!("sniff {sniff}, protocol rule {protocol_rule}, {original}, fixed {fixed}");
+            let flow = stream.flow().unwrap();
+            assert_eq!(
+                flow.metadata.remote_destination,
+                route.to_string(),
+                "{case}"
+            );
+            assert_eq!(flow.metadata.sniff_host, host, "{case}");
+            assert_eq!(flow.metadata.sniff_protocol, label, "{case}");
+            assert_eq!(
+                flow.metadata.shoes_original_destination,
+                original.to_string(),
+                "{case}"
+            );
+        }
+    }
+}

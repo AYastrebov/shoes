@@ -8,7 +8,7 @@ Rules determine how incoming connections are routed.
 ### UDP Protocol Routing
 
 `network` matches the logical transport (`tcp` or `udp`), not the outer proxy
-carrier. `protocol` matches `stun` or `dtls` in the first inner UDP datagram.
+carrier. `protocol` matches `stun`, `dtls`, or `quic` in the first inner UDP datagram.
 Both accept a scalar or list of alternatives; unknown values reject the config.
 They compose with other predicates through `all`, `any`, and `not`.
 
@@ -27,8 +27,9 @@ The named groups must exist. See the complete
 [UDP protocol routing example](/examples/udp_protocol_routing/).
 Classification runs automatically when any rule on the listener contains a `protocol`
 predicate, including inside rule source groups. It does not require `sniff: true`,
-hostname rules, an IP-literal target, or a standard STUN port. The existing `sniff`
-setting remains specific to TCP hostname inspection. Local DNS interception still
+hostname rules, an IP-literal target, or a standard STUN port. The `sniff`
+setting controls hostname inspection only: TCP hostnames and
+[QUIC server names](#quic-server-names). Local DNS interception still
 takes precedence over routing rules.
 
 The route is selected once per UDP flow/destination. Subsequent DTLS, media, or
@@ -57,6 +58,18 @@ content types, version `FE FF` or `FE FD`, and complete lengths, including conca
 records. DTLS CID records and DTLS 1.3 encrypted unified headers are not independently
 classified; initial DTLS 1.3 plaintext handshakes can still match classic framing.
 
+`quic` labels a flow whose first datagram is a client Initial packet that decrypts
+with the public Initial keys of QUIC version 1, version 2, or drafts 29 to 32.
+Flows observed midstream, other QUIC versions, and anything that fails
+authentication have no label. Blocking the label is a common way to make browsers
+fall back from HTTP/3 to TCP:
+
+```yaml
+rules:
+  - conditions: {protocol: quic}
+    action: block
+```
+
 These are spoofable protocol hints, not proof of WebRTC or authenticated identity.
 Encrypted TURN-over-TLS, unrelated peer flows, and flows observed midstream can
 remain unclassified. Separate STUN/peer destinations do not gain shared NAT mappings
@@ -68,6 +81,28 @@ Connection metadata exposes the detected label as `sniffProtocol`, independently
 of the inbound proxy `type`. When UDP classification is enabled, connection notes
 record the label or `unknown`; no protocol note is emitted when classification is disabled.
 
+### QUIC Server Names
+
+With `sniff: true`, hostname rules also see the server name of a QUIC
+ClientHello. This is what lets a TUN route HTTP/3 by domain when clients
+connect to real IP addresses. It follows the TCP rules below: only literal IP
+targets and restored Fake DNS mappings are inspected, the name is used for
+hostname rules only, and the destination and IP rules keep the original
+address. Connection metadata reports the name as `sniffHost`.
+
+Browsers spread the ClientHello over several Initial datagrams and reorder its
+pieces. TUN and WireGuard inbound flows therefore hold their first datagrams,
+up to four and for at most 300 ms, until the name is known, and then forward
+them unchanged in order. Only a flow that starts with a readable QUIC Initial
+and an unfinished ClientHello waits; other UDP is routed on its first datagram
+as before. If the name does not arrive, the flow follows the rules without it.
+Multi-destination proxy UDP (SOCKS, XUDP, Hysteria2, TUIC) and fixed-target
+UDP streams inspect the first datagram only, so a ClientHello that continues
+in a second datagram yields the `quic` label but no name there.
+
+The probe keeps at most 16 KiB of ClientHello per flow. Encrypted ClientHello
+exposes only its public outer name, as with TCP.
+
 <a id="tls-sni-routing"></a>
 
 ### TCP Hostname Sniffing
@@ -75,8 +110,9 @@ record the label or `unknown`; no protocol note is emitted when classification i
 Set `sniff: true` on a server (including WireGuard) or TUN configuration to use
 visible TLS ClientHello SNI or cleartext HTTP/1.0 and HTTP/1.1 Host for hostname
 rules. The default is `false`. The option applies to logical TCP streams,
-including multiplexed and QUIC-carried TCP, not UDP/QUIC Initial packets,
-HTTP/2 or HTTP/3 application headers, or the outer TLS carrier handshake.
+including multiplexed and QUIC-carried TCP, and to
+[QUIC server names](#quic-server-names) on UDP. It does not read HTTP/2 or
+HTTP/3 application headers or the outer TLS carrier handshake.
 Nested `override_rules` inherit the setting.
 
 Sniffing applies to literal IP targets, including restored Fake DNS mappings,

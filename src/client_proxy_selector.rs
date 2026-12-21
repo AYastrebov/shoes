@@ -259,6 +259,8 @@ pub(crate) struct PreparedDestination {
     connection_target: ResolvedLocation,
     source: DestinationSource,
     pub(crate) traffic: Traffic,
+    /// Server name read from the flow's first datagrams, for hostname rules only.
+    pub(crate) sniffed_host: Option<String>,
 }
 
 impl PreparedDestination {
@@ -271,6 +273,7 @@ impl PreparedDestination {
                 .hostname()
                 .map(str::to_owned),
             fake_dns: self.is_fake_dns(),
+            sniff_host: self.sniffed_host.clone(),
             sniff_protocol: self.traffic.protocol,
             ..Default::default()
         }
@@ -462,6 +465,7 @@ impl ClientProxySelector {
                 connection_target: NetLocation::new(Address::Hostname(name), addr.port()).into(),
                 source: DestinationSource::FakeDns,
                 traffic: Traffic::TCP,
+                sniffed_host: None,
             }));
         }
         self.validate_real_target(&location)?;
@@ -475,6 +479,7 @@ impl ClientProxySelector {
             connection_target: location,
             source,
             traffic: Traffic::TCP,
+            sniffed_host: None,
         }))
     }
 

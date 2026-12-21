@@ -1,6 +1,54 @@
 use crate::rules::Protocol;
 
-pub(crate) fn classify(packet: &[u8]) -> Option<Protocol> {
+use super::quic::QuicProbe;
+
+/// Inspection of the first client datagrams of one UDP flow.
+///
+/// STUN and DTLS are settled by the first datagram. A QUIC ClientHello can
+/// span several, so the probe stays open until the server name is settled.
+pub(crate) struct FlowProbe {
+    protocol: Option<Protocol>,
+    quic: Option<Box<QuicProbe>>,
+}
+
+impl FlowProbe {
+    pub(crate) fn new(packet: &[u8]) -> Self {
+        let mut probe = Self {
+            protocol: classify(packet),
+            quic: None,
+        };
+        if probe.protocol.is_none() {
+            let mut quic = QuicProbe::new();
+            quic.feed(packet);
+            if quic.is_quic() {
+                probe.protocol = Some(Protocol::Quic);
+                probe.quic = Some(Box::new(quic));
+            }
+        }
+        probe
+    }
+
+    pub(crate) fn protocol(&self) -> Option<Protocol> {
+        self.protocol
+    }
+
+    /// True while a later datagram could still supply the QUIC server name.
+    pub(crate) fn needs_more(&self) -> bool {
+        self.quic.as_ref().is_some_and(|quic| quic.needs_more())
+    }
+
+    pub(crate) fn feed(&mut self, packet: &[u8]) {
+        if let Some(quic) = &mut self.quic {
+            quic.feed(packet);
+        }
+    }
+
+    pub(crate) fn into_hostname(self) -> Option<String> {
+        self.quic.and_then(|quic| quic.into_hostname())
+    }
+}
+
+fn classify(packet: &[u8]) -> Option<Protocol> {
     if stun(packet) {
         Some(Protocol::Stun)
     } else if dtls(packet) {

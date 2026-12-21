@@ -7,7 +7,7 @@ description: "shoes 规则系统配置。"
 
 ### UDP 协议路由
 
-`network` 匹配逻辑传输层 `tcp` 或 `udp`，不是外层代理传输。`protocol` 根据流的首个内部 UDP 数据报识别 `stun` 或 `dtls`。两者接受单值或备选值列表，并通过 `all`、`any`、`not` 组合；未知值会导致配置校验失败。
+`network` 匹配逻辑传输层 `tcp` 或 `udp`，不是外层代理传输。`protocol` 根据流的首个内部 UDP 数据报识别 `stun`、`dtls` 或 `quic`。两者接受单值或备选值列表，并通过 `all`、`any`、`not` 组合；未知值会导致配置校验失败。
 
 ```yaml
 rules:
@@ -20,7 +20,7 @@ rules:
     client_chain: main
 ```
 
-客户端组必须预先定义。完整配置见 [UDP 协议路由示例](/zh-cn/examples/udp_protocol_routing/)。当监听器的任意规则包含 `protocol` 条件时自动检测，包括规则源组中的条件；不依赖 `sniff: true`、主机名规则、IP 目标或标准端口。`sniff` 仍仅控制 TCP 主机名检测，本地 DNS 拦截仍优先。
+客户端组必须预先定义。完整配置见 [UDP 协议路由示例](/zh-cn/examples/udp_protocol_routing/)。当监听器的任意规则包含 `protocol` 条件时自动检测，包括规则源组中的条件；不依赖 `sniff: true`、主机名规则、IP 目标或标准端口。`sniff` 只控制主机名检测：TCP 主机名和 [QUIC 服务器名称](#quic-server-names)；本地 DNS 拦截仍优先。
 
 每个 UDP 流或目的地只选路一次，后续 DTLS、媒体和 TURN ChannelData 保持同一路径，不逐包重新选路。支持 TUN/WireGuard、多目标 UDP、XUDP、QUIC 代理关联及固定目标 UDP 流。固定目标模式最多等待 300 毫秒读取一个完整数据报，最大 65,535 字节；部分帧保留供后续转发。需要先回复成功的协议会提前回复，此后阻止或连接失败只关闭流，不再回复第二个状态。其他路径使用已有的首包，不等待更多数据报。所有数据报保持原样。
 
@@ -30,12 +30,29 @@ rules:
 
 这不是完整 WebRTC 识别或防泄漏策略。标签可伪造，TURN-over-TLS、其他对等流和中途捕获的流可能无法识别；不同目的地不会因此共享 NAT 映射或出口。通话建议选用附近的单一原生 UDP 出口，TCP 承载在丢包时可能发生队头阻塞。连接元数据的 `sniffProtocol` 显示识别结果，不改变原有代理 `type` 字段。启用 UDP 协议检测时，连接记录显示协议标签或 `unknown`；未启用时不记录协议检测结果。
 
+`quic` 标记首个数据报为客户端 Initial 包的流，该包须能用 QUIC v1、v2 或草案 29 至 32 的公开 Initial 密钥解密。中途捕获的流、其他 QUIC 版本和认证失败的数据没有标签。阻止该标签可让浏览器从 HTTP/3 回退到 TCP：
+
+```yaml
+rules:
+  - conditions: {protocol: quic}
+    action: block
+```
+
+<a id="quic-server-names"></a>
+### QUIC 服务器名称
+
+设置 `sniff: true` 后，主机名规则还可使用 QUIC ClientHello 中的服务器名称，因此 TUN 在客户端连接真实 IP 时也能按域名路由 HTTP/3。规则与下文 TCP 嗅探一致：只检测 IP 目标和恢复的 Fake DNS 映射，名称仅用于主机名规则，目的地址和 IP 规则仍使用原始地址。连接元数据的 `sniffHost` 显示该名称。
+
+浏览器会把 ClientHello 分散到多个 Initial 数据报并打乱顺序。TUN 和 WireGuard 入站流因此会暂存最初的数据报，最多四个、最长 300 毫秒，直到获得名称，然后按原顺序原样转发。只有以可读取的 QUIC Initial 开头且 ClientHello 未完整的流才会等待，其他 UDP 仍按首个数据报路由。名称未到达时，该流按无名称的规则处理。多目标代理 UDP（SOCKS、XUDP、Hysteria2、TUIC）和固定目标 UDP 流只检测首个数据报，ClientHello 延续到第二个数据报时只有 `quic` 标签，没有名称。
+
+每个流最多保留 16 KiB 的 ClientHello。使用 ECH 时与 TCP 相同，只能看到公开的外层名称。
+
 <a id="tls-sni-路由"></a>
 
 <a id="tcp-hostname-sniffing"></a>
 ### TCP 主机名嗅探
 
-在服务器上设置 `sniff: true`（包括 WireGuard）或 TUN 配置，以使用可见的 TLS ClientHello SNI 或明文 HTTP/1.0 和 HTTP/1.1 Host 作为主机名规则。默认为 `false`。该选项适用于逻辑 TCP 流，包括复用和 QUIC 承载的 TCP，而不是 UDP/QUIC 初始数据包、HTTP/2 或 HTTP/3 应用标头或外部 TLS 承载层握手。嵌套的 `override_rules` 继承该设置。
+在服务器上设置 `sniff: true`（包括 WireGuard）或 TUN 配置，以使用可见的 TLS ClientHello SNI 或明文 HTTP/1.0 和 HTTP/1.1 Host 作为主机名规则。默认为 `false`。该选项适用于逻辑 TCP 流，包括复用和 QUIC 承载的 TCP，以及 UDP 上的 [QUIC 服务器名称](#quic-server-names)；不读取 HTTP/2 或 HTTP/3 应用标头或外部 TLS 承载层握手。嵌套的 `override_rules` 继承该设置。
 
 当存在主机名规则时，嗅探适用于文字 IP 目标，包括恢复的 Fake DNS 映射。不会嗅探显式提供的主机名。仅对于主机名规则，嗅探到的主机名优先于恢复的 DNS 名称。 IP/CIDR 掩码和出站目的地仍使用原始真实 IP 或恢复的 DNS 主机名，包括通过代理链。 IP 规则在需要时解析恢复的主机名，而不是嗅探的名称。显式规则 `override_address` 仍然可以更改目的地。
 

@@ -23,7 +23,9 @@ impl<S: AsyncMessageStream> PeekMessageStream<S> {
         }
     }
 
-    pub(crate) async fn peek(&mut self) -> io::Result<Option<crate::rules::Protocol>> {
+    /// Captures the first datagram for replay and inspects it. `None` means no
+    /// datagram arrived within the sniff window.
+    pub(crate) async fn peek(&mut self) -> io::Result<Option<crate::sniff::udp::FlowProbe>> {
         let mut packet = crate::util::allocate_vec(65535);
         let mut buffer = ReadBuf::new(&mut packet);
         let read = poll_fn(|cx| Pin::new(&mut self.inner).poll_read_message(cx, &mut buffer));
@@ -39,9 +41,9 @@ impl<S: AsyncMessageStream> PeekMessageStream<S> {
                     ));
                 }
                 packet.truncate(len);
-                let protocol = crate::sniff::udp::classify(&packet);
+                let probe = crate::sniff::udp::FlowProbe::new(&packet);
                 self.packet = Some(packet.into_boxed_slice());
-                Ok(protocol)
+                Ok(Some(probe))
             }
         }
     }
@@ -143,7 +145,7 @@ mod tests {
             let mut stream = PeekMessageStream::new(VlessMessageStream::new(server));
             peer.write_all(&wire[..split]).await.unwrap();
             let started = tokio::time::Instant::now();
-            assert_eq!(stream.peek().await.unwrap(), None);
+            assert!(stream.peek().await.unwrap().is_none());
             assert_eq!(started.elapsed(), std::time::Duration::from_millis(300));
             peer.write_all(&wire[split..]).await.unwrap();
             assert_eq!(read(&mut stream).await, packet);
@@ -172,7 +174,9 @@ mod tests {
                 .unwrap();
             peer.write_all(&packet).await.unwrap();
             peer.write_all(&[0, 1, 42]).await.unwrap();
-            assert_eq!(stream.peek().await.unwrap(), protocol);
+            let probe = stream.peek().await.unwrap().unwrap();
+            assert_eq!(probe.protocol(), protocol);
+            assert!(!probe.needs_more());
             let mut tiny = [0; 1];
             assert!(
                 poll_fn(
@@ -194,7 +198,7 @@ mod tests {
             .await
             .unwrap();
         let mut stream = PeekMessageStream::new(server);
-        assert_eq!(stream.peek().await.unwrap(), None);
+        assert_eq!(stream.peek().await.unwrap().unwrap().protocol(), None);
         assert!(!stream.read_message_eof_on_empty());
         assert!(read(&mut stream).await.is_empty());
         for prefix in [vec![], vec![0], vec![0, 5, 1]] {
@@ -204,7 +208,7 @@ mod tests {
             let mut stream = PeekMessageStream::new(VlessMessageStream::new(server));
             assert!(stream.read_message_eof_on_empty());
             assert_eq!(
-                stream.peek().await.unwrap_err().kind(),
+                stream.peek().await.err().unwrap().kind(),
                 io::ErrorKind::UnexpectedEof
             );
         }

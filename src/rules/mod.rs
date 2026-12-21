@@ -33,6 +33,7 @@ pub enum Network {
 pub enum Protocol {
     Stun,
     Dtls,
+    Quic,
 }
 
 impl Protocol {
@@ -40,6 +41,7 @@ impl Protocol {
         match self {
             Self::Stun => "stun",
             Self::Dtls => "dtls",
+            Self::Quic => "quic",
         }
     }
 }

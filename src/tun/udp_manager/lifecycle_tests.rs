@@ -626,3 +626,189 @@ async fn lru_eviction_aborts_stalled_session() {
     tokio::task::yield_now().await;
     assert_eq!(weak.strong_count(), 0);
 }
+
+#[tokio::test]
+async fn split_quic_hello_is_held_until_its_server_name_is_known() {
+    use crate::client_proxy_selector::{ConnectAction, ConnectRule};
+    use crate::rules::{Compiler, Expression};
+    use tokio::net::UdpSocket;
+
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let named = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rule = |condition, socket: &UdpSocket| {
+        ConnectRule::compiled(
+            Compiler::default().compile(condition).unwrap(),
+            false,
+            ConnectAction::new_allow(
+                Some(NetLocation::from_ip_addr(
+                    "127.0.0.1".parse().unwrap(),
+                    socket.local_addr().unwrap().port(),
+                )),
+                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+            ),
+        )
+    };
+    let selector = Arc::new(
+        ClientProxySelector::new(vec![
+            rule(
+                Expression::DomainSuffix(vec!["sniff.example".into()]),
+                &named,
+            ),
+            rule(Expression::AnyDestination(true), &fallback),
+        ])
+        .with_sniff(true),
+    );
+    let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
+    let (response_tx, _responses) = mpsc::channel(RESPONSE_CHANNEL_SIZE);
+    let slots = Arc::new(Budget::new(Some(8)));
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(session_task(
+        "10.0.0.2:1234".parse().unwrap(),
+        rx,
+        response_tx,
+        selector,
+        resolver,
+        slots.clone(),
+        Some(2),
+    ));
+    let bytes = Arc::new(Budget::new(None));
+    let send = |destination: &str, payload: &[u8]| {
+        let packet =
+            QueuedPacket::reserve(PacketBuffer::copy_from_slice(payload), &bytes, false).unwrap();
+        tx.try_send((destination.parse().unwrap(), packet))
+            .ok()
+            .unwrap();
+    };
+    let receive = |socket: &'static str, expected: Vec<u8>| {
+        let socket = if socket == "named" { &named } else { &fallback };
+        async move {
+            let mut buffer = vec![0; 65535];
+            let (len, _) =
+                tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut buffer))
+                    .await
+                    .expect("datagram was not forwarded")
+                    .unwrap();
+            assert_eq!(&buffer[..len], expected);
+        }
+    };
+    let idle = |socket: &'static str| {
+        let socket = if socket == "named" { &named } else { &fallback };
+        async move {
+            let mut buffer = [0; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), socket.recv_from(&mut buffer))
+                    .await
+                    .is_err()
+            );
+        }
+    };
+    let (first, second) = crate::sniff::quic::tests::split_hello();
+
+    // The first datagram alone names no server, so the flow waits.
+    send("192.0.2.1:443", &first);
+    idle("named").await;
+    idle("fallback").await;
+    assert_eq!(slots.available_permits(), 7);
+    send("192.0.2.1:443", &second);
+    receive("named", first.clone()).await;
+    receive("named", second.clone()).await;
+
+    // A pending flow counts against the per-session destination limit.
+    send("192.0.2.2:443", &first);
+    send("192.0.2.3:443", b"dropped");
+    // Without the rest of the hello the flow follows the ordinary rules.
+    let started = Instant::now();
+    receive("fallback", first.clone()).await;
+    assert!(started.elapsed() >= Duration::from_millis(200));
+    idle("fallback").await;
+    idle("named").await;
+    drop(tx);
+    tasks.join_next().await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn datagrams_other_than_a_split_hello_are_routed_at_once() {
+    use crate::client_proxy_selector::{ConnectAction, ConnectRule};
+    use crate::rules::{Compiler, Expression};
+    use tokio::net::UdpSocket;
+
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let named = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let fallback = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let rule = |condition, socket: &UdpSocket| {
+        ConnectRule::compiled(
+            Compiler::default().compile(condition).unwrap(),
+            false,
+            ConnectAction::new_allow(
+                Some(NetLocation::from_ip_addr(
+                    "127.0.0.1".parse().unwrap(),
+                    socket.local_addr().unwrap().port(),
+                )),
+                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+            ),
+        )
+    };
+    let (first, _) = crate::sniff::quic::tests::split_hello();
+    let complete = crate::sniff::quic::tests::single_hello();
+    // (sniff enabled, hostname rule present)
+    for (sniff, hostname_rule) in [(true, true), (false, true), (true, false)] {
+        let mut rules = Vec::new();
+        if hostname_rule {
+            rules.push(rule(
+                Expression::DomainSuffix(vec!["sniff.example".into()]),
+                &named,
+            ));
+        }
+        rules.push(rule(Expression::AnyDestination(true), &fallback));
+        let selector = Arc::new(ClientProxySelector::new(rules).with_sniff(sniff));
+        let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
+        let (response_tx, _responses) = mpsc::channel(RESPONSE_CHANNEL_SIZE);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(session_task(
+            "10.0.0.2:1234".parse().unwrap(),
+            rx,
+            response_tx,
+            selector,
+            resolver.clone(),
+            Arc::new(Budget::new(None)),
+            None,
+        ));
+        let bytes = Arc::new(Budget::new(None));
+        let mut expected_named = Vec::new();
+        let mut expected_fallback = Vec::new();
+        for (destination, payload) in [
+            ("192.0.2.1:443", &complete),
+            ("192.0.2.2:443", &b"plain".to_vec()),
+            ("192.0.2.3:443", &first),
+        ] {
+            let waits = sniff && hostname_rule && *payload == first;
+            if waits {
+                continue;
+            }
+            let packet =
+                QueuedPacket::reserve(PacketBuffer::copy_from_slice(payload), &bytes, false)
+                    .unwrap();
+            tx.try_send((destination.parse().unwrap(), packet))
+                .ok()
+                .unwrap();
+            if sniff && hostname_rule && *payload == complete {
+                expected_named.push(payload.clone());
+            } else {
+                expected_fallback.push(payload.clone());
+            }
+        }
+        for (socket, expected) in [(&named, expected_named), (&fallback, expected_fallback)] {
+            for payload in expected {
+                let mut buffer = vec![0; 65535];
+                // Well inside the sniff window: nothing waited for more datagrams.
+                let (len, _) =
+                    tokio::time::timeout(Duration::from_millis(150), socket.recv_from(&mut buffer))
+                        .await
+                        .expect("datagram was held")
+                        .unwrap();
+                assert_eq!(&buffer[..len], payload);
+            }
+        }
+    }
+}
