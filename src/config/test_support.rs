@@ -327,6 +327,7 @@ impl Inline for ResolvedTunConfig {
             mtu: source.mtu,
             tcp_enabled: source.tcp_enabled,
             udp_enabled: source.udp_enabled,
+            udp_idle_timeout_secs: source.udp_idle_timeout_secs,
             icmp_enabled: source.icmp_enabled,
             rules: rules(source.rules),
             dns: source.dns.map(ResolvedDnsConfig::inline),

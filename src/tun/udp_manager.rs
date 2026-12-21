@@ -31,7 +31,8 @@ use crate::resources::{Budget, BudgetPermit};
 use super::packet::PacketBuffer;
 use super::udp_handler::{UdpMessage, UdpReader, UdpWriter};
 
-/// Session timeout - sessions without activity are expired
+/// Session timeout - sessions without activity are expired, later when the
+/// configured flow idle timeout requires it
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Holds an upload burst while the next task is waiting to be scheduled.
@@ -40,9 +41,6 @@ const CHANNEL_SIZE: usize = 128;
 /// Response channel buffer size. Bounds memory growth when destination
 /// tasks produce responses faster than the manager can write to TUN.
 const RESPONSE_CHANNEL_SIZE: usize = 32;
-
-/// Per-destination connection timeout (self-enforced by destination tasks)
-const CONNECTION_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Maximum time to wait for a single write to complete before treating
 /// the connection as dead. Bounds orphan lifetime if the underlying
@@ -76,6 +74,8 @@ pub struct TunUdpManager {
     destinations_per_session: Option<usize>,
     queued_bytes: Arc<Budget>,
     compact_payloads: bool,
+    /// Per-destination idle timeout, self-enforced by destination tasks.
+    idle_timeout: Duration,
 }
 
 struct QueuedPacket {
@@ -146,7 +146,13 @@ impl TunUdpManager {
             destinations_per_session: limits.max_udp_destinations_per_session,
             queued_bytes: Arc::new(Budget::new(limits.max_udp_queued_bytes)),
             compact_payloads: limits.max_udp_queued_bytes.is_some(),
+            idle_timeout: Duration::from_secs(crate::config::tun::default_udp_idle_timeout_secs()),
         }
+    }
+
+    pub(crate) fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
     }
 
     /// Run the UDP manager until shutdown.
@@ -273,6 +279,7 @@ impl TunUdpManager {
             self.resolver.clone(),
             self.destination_slots.clone(),
             self.destinations_per_session,
+            self.idle_timeout,
         ));
 
         let session = Session {
@@ -287,11 +294,14 @@ impl TunUdpManager {
     /// Clean up expired and dead sessions.
     fn cleanup_sessions(&mut self) {
         let now = Instant::now();
+        // A session must outlive its destinations, whose idle clocks start
+        // only after a setup that takes up to WRITE_TIMEOUT.
+        let session_timeout = SESSION_TIMEOUT.max(self.idle_timeout + WRITE_TIMEOUT);
         let expired: Vec<SocketAddr> = self
             .sessions
             .iter()
             .filter(|(_, session)| {
-                !session.is_alive() || now.duration_since(session.last_active) > SESSION_TIMEOUT
+                !session.is_alive() || now.duration_since(session.last_active) > session_timeout
             })
             .map(|(addr, _)| *addr)
             .collect();
@@ -325,6 +335,7 @@ impl Drop for DestinationEntry {
 /// Routes outbound packets to per-destination tasks and lets those tasks
 /// forward responses directly to the TUN manager. The select loop is fully
 /// event-driven with no polling.
+#[allow(clippy::too_many_arguments)]
 async fn session_task(
     peer_addr: SocketAddr,
     mut rx: mpsc::Receiver<(SocketAddr, QueuedPacket)>,
@@ -333,6 +344,7 @@ async fn session_task(
     resolver: Arc<dyn Resolver>,
     destination_slots: Arc<Budget>,
     destinations_per_session: Option<usize>,
+    idle_timeout: Duration,
 ) {
     debug!("[TunUdpSession {}] Starting", peer_addr);
 
@@ -359,6 +371,7 @@ async fn session_task(
                         let pending = probing.remove(&dest).unwrap();
                         let opened = open_destination(
                             peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                            idle_timeout,
                         )
                         .await;
                         if let Some(entry) = opened {
@@ -413,6 +426,7 @@ async fn session_task(
                     }
                     let opened = open_destination(
                         peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                        idle_timeout,
                     )
                     .await;
                     if let Some(entry) = opened {
@@ -456,6 +470,7 @@ async fn session_task(
                     let pending = probing.remove(&dest).unwrap();
                     let opened = open_destination(
                         peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                        idle_timeout,
                     )
                     .await;
                     if let Some(entry) = opened {
@@ -502,6 +517,7 @@ async fn open_destination(
     proxy_selector: &Arc<ClientProxySelector>,
     resolver: &Arc<dyn Resolver>,
     response_tx: &mpsc::Sender<UdpMessage>,
+    idle_timeout: Duration,
 ) -> Option<DestinationEntry> {
     let Probing {
         probe,
@@ -540,6 +556,7 @@ async fn open_destination(
         write_rx,
         response_tx.clone(),
         permit,
+        idle_timeout,
     ));
 
     debug!(
@@ -555,7 +572,7 @@ async fn open_destination(
 
 /// Per-destination task. Owns the proxy stream exclusively, handling both
 /// reads (blocking) and writes (via channel). Self-terminates after
-/// CONNECTION_TIMEOUT of inactivity. Sends responses directly to the
+/// `idle_timeout` of inactivity. Sends responses directly to the
 /// TUN manager, bypassing the session task.
 async fn destination_task(
     peer_addr: SocketAddr,
@@ -564,9 +581,10 @@ async fn destination_task(
     mut write_rx: mpsc::Receiver<QueuedPacket>,
     response_tx: mpsc::Sender<UdpMessage>,
     _permit: BudgetPermit,
+    idle_timeout: Duration,
 ) {
     let mut read_buf = vec![0u8; 65535];
-    let sleep = tokio::time::sleep(CONNECTION_TIMEOUT);
+    let sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(sleep);
     let write_timeout = tokio::time::sleep(WRITE_TIMEOUT);
     tokio::pin!(write_timeout);
@@ -619,7 +637,7 @@ async fn destination_task(
                 if len == 0 && stream.read_message_eof_on_empty() {
                     break;
                 }
-                sleep.as_mut().reset(Instant::now() + CONNECTION_TIMEOUT);
+                sleep.as_mut().reset(Instant::now() + idle_timeout);
 
                 debug!(
                     "[TunUdpSession {}] Response from {}: {} bytes",
@@ -647,7 +665,7 @@ async fn destination_task(
                 break;
             }
             Action::Write(Some(packet)) => {
-                sleep.as_mut().reset(Instant::now() + CONNECTION_TIMEOUT);
+                sleep.as_mut().reset(Instant::now() + idle_timeout);
                 write_timeout.as_mut().reset(Instant::now() + WRITE_TIMEOUT);
                 pending = Some(packet);
                 flushing = false;

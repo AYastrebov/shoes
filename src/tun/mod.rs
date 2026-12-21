@@ -231,6 +231,7 @@ async fn run_tun_server_inner(
         let proxy_selector = proxy_selector.clone();
         let resolver = resolver.clone();
         let limits = config.resource_limits.clone();
+        let idle_timeout = config.udp_idle_timeout;
         let wake = tcp_stack.wake_handle();
 
         crate::network_tasks::spawn_in(&mut tasks, async move {
@@ -240,6 +241,7 @@ async fn run_tun_server_inner(
                 proxy_selector,
                 resolver,
                 limits,
+                idle_timeout,
                 wake,
             )
             .await;
@@ -357,6 +359,7 @@ async fn handle_udp_packets(
     proxy_selector: Arc<ClientProxySelector>,
     resolver: Arc<dyn Resolver>,
     limits: crate::config::tun::TunResourceLimits,
+    idle_timeout: std::time::Duration,
     wake: wake::Wake,
 ) {
     info!("Starting UDP handler (session-based)");
@@ -364,7 +367,8 @@ async fn handle_udp_packets(
     let udp_handler = udp_handler::UdpHandler::new(from_stack_rx, to_stack_tx, wake);
     let (reader, writer) = udp_handler.split();
 
-    let manager = TunUdpManager::new(reader, writer, proxy_selector, resolver, limits);
+    let manager = TunUdpManager::new(reader, writer, proxy_selector, resolver, limits)
+        .with_idle_timeout(idle_timeout);
 
     if let Err(e) = manager.run().await {
         warn!("UDP handler error: {}", e);
@@ -484,6 +488,8 @@ async fn run_tun_from_config_inner(
         .icmp_enabled(config.icmp_enabled)
         .close_fd_on_drop(close_fd_on_drop);
     tun_server_config.resource_limits = config.resource_limits;
+    tun_server_config.udp_idle_timeout =
+        std::time::Duration::from_secs(config.udp_idle_timeout_secs);
     tun_server_config.segmentation_offload = config.segmentation_offload;
 
     if let Some(ref name) = config.device_name {

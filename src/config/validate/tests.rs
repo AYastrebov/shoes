@@ -1903,6 +1903,7 @@ async fn test_tun_icmp_requires_tcp() {
         netmask: None,
         destination: None,
         mtu: 1500,
+        udp_idle_timeout_secs: 120,
         tcp_enabled: false, // TCP disabled
         udp_enabled: true,
         icmp_enabled: true, // but ICMP enabled - should fail
@@ -2718,4 +2719,22 @@ async fn test_server_dns_unknown_group_ref() {
         "error should mention group name: {}",
         err
     );
+}
+
+#[test]
+fn tun_udp_idle_timeout_range_is_enforced() {
+    for (seconds, valid) in [(0, false), (1, true), (86400, true), (86401, false)] {
+        let yaml = format!("- device_fd: 3\n  udp_idle_timeout_secs: {seconds}");
+        let result = create_server_configs(serde_yaml::from_str(&yaml).unwrap());
+        match result {
+            Ok(_) => assert!(valid, "{seconds}"),
+            Err(error) => {
+                assert!(!valid, "{seconds}: {error}");
+                assert!(
+                    error.to_string().contains("udp_idle_timeout_secs"),
+                    "{error}"
+                );
+            }
+        }
+    }
 }

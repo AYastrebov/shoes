@@ -124,6 +124,14 @@ mod tests {
     }
 
     #[test]
+    fn udp_idle_timeout_defaults_to_two_minutes() {
+        let config: TunConfig = serde_yaml::from_str("{}").unwrap();
+        assert_eq!(config.udp_idle_timeout_secs, 120);
+        let config: TunConfig = serde_yaml::from_str("udp_idle_timeout_secs: 300").unwrap();
+        assert_eq!(config.udp_idle_timeout_secs, 300);
+    }
+
+    #[test]
     fn tun_buffer_default_applies_to_omitted_and_partial_limits() {
         for yaml in [
             "{}",
@@ -181,6 +189,10 @@ mod tests {
         limits.max_udp_queued_bytes = Some(65534);
         assert!(limits.validate().is_err());
     }
+}
+
+pub(crate) fn default_udp_idle_timeout_secs() -> u64 {
+    120
 }
 
 fn default_mtu() -> u16 {
@@ -287,6 +299,11 @@ pub struct TunRecord<R, D> {
     /// Default: true
     #[serde(default = "default_true")]
     pub udp_enabled: bool,
+
+    /// Seconds a UDP flow may carry no traffic before it is closed, 1-86400.
+    /// Default: 120
+    #[serde(default = "default_udp_idle_timeout_secs")]
+    pub udp_idle_timeout_secs: u64,
 
     /// Enable ICMP (ping) handling.
     /// Note: ICMP requires TCP to be enabled as well.

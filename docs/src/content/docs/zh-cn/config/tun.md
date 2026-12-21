@@ -23,6 +23,7 @@ device_fd: int                 # FD from VpnService (Android) or NEPacketTunnelP
 mtu: 1500                      # Default: 1500 (Linux), 9000 (Android), 4064 (iOS)
 tcp_enabled: true              # Default: true
 udp_enabled: true              # Default: true
+udp_idle_timeout_secs: 120     # Default: 120; 1-86400
 icmp_enabled: true             # Default: true
 dns_hijack: true               # Optional: intercept TCP/UDP port 53 independently of fake-IP
 
@@ -55,6 +56,8 @@ TUN 协议栈中的每个 TCP 连接有四个缓冲区，默认缓冲区容量�
 **升级提示：** 如果设置了 `tcp_memory_bytes` 但未指定 `tcp_buffer_size`，新默认值会降低按内存预算计算的连接上限：32 MiB 预算允许的连接数从 256 降至 64。之前有效但低于 524,288 字节的预算现在无法在新默认值下通过验证。显式设置 `tcp_buffer_size: 32768` 可保持原有缓冲区大小和准入计算方式。
 
 当 TCP 内存和连接上限均设置时，将应用较低的有效连接计数。这些限制与[进程范围的准入](/zh-cn/config/global-settings/#admission-caps) 是分开的。
+
+`udp_idle_timeout_secs` 写在 TUN 条目上，而不是 `resource_limits` 中。UDP 流（一个源地址和端口与一个目标之间的通信）如果在这么多秒内两个方向都没有数据报，就会被关闭；下一个数据报会打开一个新的流。默认值为 120，可接受范围为 1 到 86,400。打开的流会占用一个套接字或数据流、一个 64 KiB 读缓冲区，以及 `max_udp_destinations` 限制中的一个名额，因此超时越长，保留的内存越多。代理服务器或路径上的 NAT 可能更早丢弃空闲的流。重载会关闭已打开的流，新的流使用新值。
 
 UDP 响应会等待有界响应队列和 TUN 输出队列中的可用容量，而不是在突发流量短暂填满队列时丢包。上传队列在每个阶段（TUN 入口、源会话和目标）最多容纳 128 个数据包；队列饱和时仍会丢包，避免慢速目标阻塞其他流量。内核 UDP 缓冲区和 TUN 设备队列在过载时也可能丢包。`max_udp_queued_bytes` 仅限制排队的上传载荷，不代表全部 UDP 内存；`tcp_buffer_size` 不会改变 UDP 队列容量。
 

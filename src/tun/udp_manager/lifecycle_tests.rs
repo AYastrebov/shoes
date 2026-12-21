@@ -107,6 +107,7 @@ async fn buffered_xudp_replies_survive_response_queue_backpressure() {
         write_rx,
         response_tx,
         slots.acquire(1).unwrap(),
+        Duration::from_secs(120),
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
         for sequence in 0..COUNT {
@@ -185,6 +186,7 @@ async fn backpressured_reply_releases_destination_on_every_exit_path() {
             write_rx,
             response_tx,
             slots.acquire(1).unwrap(),
+            Duration::from_secs(120),
         ));
         assert!(futures::poll!(task.as_mut()).is_pending());
         assert_eq!(slots.available_permits(), 0);
@@ -230,6 +232,7 @@ async fn buffered_reply_bursts_share_capacity_without_losing_other_flows() {
             rx,
             responses.clone(),
             slots.acquire(1).unwrap(),
+            Duration::from_secs(120),
         ));
     }
     drop(responses);
@@ -343,6 +346,7 @@ async fn queued_fake_dns_writes_continue_polling_delayed_replies() {
         rx,
         responses,
         slots.acquire(1).unwrap(),
+        Duration::from_secs(120),
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
         for id in 0..8 {
@@ -378,6 +382,7 @@ async fn packet_permit_survives_pending_flush_and_all_termination_paths() {
             write_rx,
             response_tx,
             slots.acquire(1).unwrap(),
+            Duration::from_secs(120),
         ));
         state.entered.notified().await;
         assert_eq!(budget.available_permits(), 0);
@@ -521,6 +526,7 @@ async fn empty_udp_reply_does_not_close_destination() {
         write_rx,
         response_tx,
         permit,
+        Duration::from_secs(120),
     ));
     for payload in [b"".as_slice(), b"still open".as_slice()] {
         assert!(
@@ -671,6 +677,7 @@ async fn split_quic_hello_is_held_until_its_server_name_is_known() {
         resolver,
         slots.clone(),
         Some(2),
+        Duration::from_secs(120),
     ));
     let bytes = Arc::new(Budget::new(None));
     let send = |destination: &str, payload: &[u8]| {
@@ -773,6 +780,7 @@ async fn datagrams_other_than_a_split_hello_are_routed_at_once() {
             resolver.clone(),
             Arc::new(Budget::new(None)),
             None,
+            Duration::from_secs(120),
         ));
         let bytes = Arc::new(Budget::new(None));
         let mut expected_named = Vec::new();
@@ -810,5 +818,63 @@ async fn datagrams_other_than_a_split_hello_are_routed_at_once() {
                 assert_eq!(&buffer[..len], payload);
             }
         }
+    }
+}
+
+/// Sends one datagram through a real flow, then reports whether the flow is
+/// still open after `idle` of paused time.
+async fn flow_survives_idle(timeout_secs: u64, idle: u64) -> bool {
+    let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (_input, from_tun) = mpsc::channel(1);
+    let (to_tun, _output) = mpsc::channel(1);
+    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
+    let (reader, writer) =
+        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let selector = crate::tcp::tcp_client_handler_factory::create_test_selector(
+        vec![crate::config::ResolvedRuleConfig::default()],
+        resolver.clone(),
+    )
+    .unwrap();
+    let limits = TunResourceLimits {
+        max_udp_destinations: Some(1),
+        ..Default::default()
+    };
+    let mut manager = TunUdpManager::new(reader, writer, Arc::new(selector), resolver, limits)
+        .with_idle_timeout(Duration::from_secs(timeout_secs));
+    let slots = manager.destination_counter();
+    manager.handle_packet(
+        "10.0.0.2:1234".parse().unwrap(),
+        remote.local_addr().unwrap(),
+        PacketBuffer::copy_from_slice(b"ping"),
+    );
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(manager.run());
+    let mut buf = [0; 16];
+    tokio::time::timeout(Duration::from_secs(5), remote.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::pause();
+    // Steps let the periodic session cleanup run at each of its ticks.
+    let mut left = idle;
+    while left > 0 {
+        let step = left.min(30);
+        tokio::time::advance(Duration::from_secs(step)).await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        left -= step;
+    }
+    let open = slots.available_permits() == 0;
+    tasks.shutdown().await;
+    tokio::time::resume();
+    open
+}
+
+#[tokio::test]
+async fn flows_close_after_the_configured_idle_timeout() {
+    // Shorter than the default, and longer than both it and the session timeout.
+    for timeout in [5, 900] {
+        assert!(flow_survives_idle(timeout, timeout - 1).await, "{timeout}");
+        assert!(!flow_survives_idle(timeout, timeout + 1).await, "{timeout}");
     }
 }

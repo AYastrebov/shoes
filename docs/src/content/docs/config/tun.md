@@ -23,6 +23,7 @@ device_fd: int                 # FD from VpnService (Android) or NEPacketTunnelP
 mtu: 1500                      # Default: 1500 (Linux), 9000 (Android), 4064 (iOS)
 tcp_enabled: true              # Default: true
 udp_enabled: true              # Default: true
+udp_idle_timeout_secs: 120     # Default: 120; 1-86400
 icmp_enabled: true             # Default: true
 dns_hijack: true               # Optional: intercept TCP/UDP port 53 independently of fake-IP
 
@@ -67,6 +68,15 @@ retain the previous buffer size and admission calculation.
 When both TCP memory and connection caps are set, the lower effective
 connection count applies. These limits are separate from
 [process-wide admission](/config/global-settings/#admission-caps).
+
+`udp_idle_timeout_secs` is set on the TUN entry, not in `resource_limits`. A UDP
+flow, one source address and port talking to one destination, is closed after
+this many seconds without a datagram in either direction; the next datagram opens
+a new one. The default is 120 and the accepted range is 1 to 86,400. An open flow
+holds a socket or stream, a 64 KiB read buffer and its place in any
+`max_udp_destinations` limit, so longer timeouts retain more memory. The proxy
+server, or a NAT on the path, may drop an idle flow sooner. A reload closes open
+flows, and new flows use the new value.
 
 UDP replies wait for capacity in the bounded response and TUN-output queues
 rather than dropping packets when a burst briefly fills either queue. Upload

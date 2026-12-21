@@ -32,6 +32,7 @@
 //! ```
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use log::info;
 use tun::{Configuration as TunConfiguration, Device};
@@ -54,6 +55,9 @@ pub struct TunServerConfig {
     /// Enable UDP packet handling.
     /// Default: true
     pub udp_enabled: bool,
+    /// How long a UDP flow may carry no traffic before it is closed.
+    /// Default: 120 seconds
+    pub udp_idle_timeout: Duration,
     /// Enable ICMP (ping) handling.
     /// Default: true
     pub icmp_enabled: bool,
@@ -112,6 +116,9 @@ impl Default for TunServerConfig {
             mtu: default_mtu,
             tcp_enabled: true,
             udp_enabled: true,
+            udp_idle_timeout: Duration::from_secs(
+                crate::config::tun::default_udp_idle_timeout_secs(),
+            ),
             icmp_enabled: true,
             tun_name: None,
             address: None,

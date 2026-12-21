@@ -377,3 +377,51 @@ async fn raw_fd_fake_dns_and_restored_application_udp_preserve_sources() {
     }
     assert!(unsafe { libc::fcntl(tun.as_raw_fd(), libc::F_GETFD) } >= 0);
 }
+
+/// Covers the path from the YAML option to the flow that enforces it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_udp_idle_timeout_reopens_an_idle_flow() {
+    timeout(TEST_TIMEOUT, async {
+        let (wire, tun) = UnixDatagram::pair().unwrap();
+        wire.set_nonblocking(true).unwrap();
+        let wire = AsyncDatagram::from_std(wire).unwrap();
+        let mut config: crate::config::ResolvedTunConfig = crate::config::test_support::from_yaml(
+            &format!(
+                "device_fd: {}\nudp_idle_timeout_secs: 1\nrules: {{masks: 0.0.0.0/0, action: allow}}",
+                tun.as_raw_fd()
+            ),
+        )
+        .unwrap();
+        for rule in config.rules.iter_mut() {
+            rule.compile(&mut crate::rules::Compiler::default())
+                .unwrap();
+        }
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let (shutdown, shutdown_rx) = oneshot::channel();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(run_tun_from_config(config, shutdown_rx, false, resolver));
+
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Descriptors carry a packet information header on Apple platforms.
+        let framed = cfg!(any(target_os = "ios", target_os = "macos"));
+        let input = request(
+            "10.23.0.2:12001".parse().unwrap(),
+            remote.local_addr().unwrap(),
+            b"ping",
+            framed,
+        );
+        let mut buf = [0; 16];
+        let mut peers = Vec::new();
+        for pause in [Duration::ZERO, Duration::ZERO, Duration::from_millis(1500)] {
+            tokio::time::sleep(pause).await;
+            wire.send(&input).await.unwrap();
+            peers.push(remote.recv_from(&mut buf).await.unwrap().1);
+        }
+        assert_eq!(peers[0], peers[1]);
+        assert_ne!(peers[1], peers[2]);
+        let _ = shutdown.send(());
+        tasks.join_next().await.unwrap().unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}

@@ -2617,6 +2617,14 @@ fn resolve_tun_config(
     global_limits: GlobalLimits,
 ) -> std::io::Result<ResolvedTunConfig> {
     config.resource_limits.validate()?;
+    // Every idle flow holds a socket, a 64 KiB read buffer and its admission slot.
+    // A day is far longer than any NAT binding is expected to live.
+    if !(1..=86400).contains(&config.udp_idle_timeout_secs) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "TUN udp_idle_timeout_secs must be 1..86400",
+        ));
+    }
     if config.segmentation_offload == Some(true)
         && (!cfg!(target_os = "linux")
             || config.device_fd.is_some()
@@ -2736,6 +2744,7 @@ fn resolve_tun_config(
         mtu: config.mtu,
         tcp_enabled: config.tcp_enabled,
         udp_enabled: config.udp_enabled,
+        udp_idle_timeout_secs: config.udp_idle_timeout_secs,
         icmp_enabled: config.icmp_enabled,
         rules,
         dns: resolve_dns_binding(config.dns),
