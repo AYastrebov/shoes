@@ -377,17 +377,54 @@ fn server_hello(random: &[u8], session_id: &[u8], suite: u16, extensions: &[u8])
 #[tokio::test]
 async fn configured_clients_send_the_browser_hello() {
     for (browser, _, expected_ja4, _) in BROWSERS {
-        let name = serde_json::to_value(browser).unwrap();
         for vision in [false, true] {
-            let inner = serde_json::json!(
-                {"type": "vless", "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"}
-            );
-            let wire = handler_hello(serde_json::json!({
-                "type": "tls", "client_hello": name, "vision": vision,
-                "alpn_protocols": BOTH, "protocol": inner,
-            }))
-            .await;
-            assert_eq!(ja4(&Hello::parse(&wire).unwrap()), expected_ja4);
+            for layer in ["tls", "reality"] {
+                let wire = handler_hello(client_protocol(layer, Some(browser), vision)).await;
+                assert_eq!(
+                    ja4(&Hello::parse(&wire).unwrap()),
+                    expected_ja4,
+                    "{layer} {vision}"
+                );
+            }
         }
     }
+}
+
+#[tokio::test]
+async fn only_reality_imitates_a_browser_unasked() {
+    let chrome_ja4 = BROWSERS[0].2;
+    for vision in [false, true] {
+        for (layer, configured, chrome) in [
+            ("reality", None, true),
+            ("reality", Some(ClientHello::Rustls), false),
+            ("tls", None, false),
+        ] {
+            let wire = handler_hello(client_protocol(layer, configured, vision)).await;
+            assert_eq!(
+                ja4(&Hello::parse(&wire).unwrap()) == chrome_ja4,
+                chrome,
+                "{layer} {configured:?} {vision}"
+            );
+        }
+    }
+}
+
+fn client_protocol(
+    layer: &str,
+    client_hello: Option<ClientHello>,
+    vision: bool,
+) -> serde_json::Value {
+    let mut protocol = serde_json::json!({
+        "type": layer, "vision": vision,
+        "protocol": {"type": "vless", "user_id": "b85798ef-e9dc-46a4-9a87-8da4499d36d0"},
+    });
+    if let Some(client_hello) = client_hello {
+        protocol["client_hello"] = serde_json::to_value(client_hello).unwrap();
+    }
+    if layer == "reality" {
+        protocol["public_key"] = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    } else {
+        protocol["alpn_protocols"] = BOTH.into();
+    }
+    protocol
 }
