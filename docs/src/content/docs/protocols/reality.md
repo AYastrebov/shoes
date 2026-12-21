@@ -58,7 +58,8 @@ P-384, and `firefox` also lists P-521 and sends a P-256 key. A target that prefe
 one of those over X25519 does not work. The client reports either that the server
 asked for a key exchange group without a key share, or that the server's
 certificate is not a REALITY one. Choose another target, or set
-`client_hello: rustls`.
+`client_hello: rustls`. A target without TLS 1.3 never works, whatever
+`client_hello` is.
 
 Only the ClientHello imitates a browser. Traffic after the handshake does not.
 

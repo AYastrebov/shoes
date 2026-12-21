@@ -264,13 +264,16 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    /// Answers one hello as a cover site that only accepts P-384.
-    async fn retry_answer(peer: &mut tokio::io::DuplexStream) {
+    /// Answers one hello as a cover site that only accepts P-384, over `version`.
+    async fn cover_answer(
+        peer: &mut tokio::io::DuplexStream,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) {
         let cert = rcgen::generate_simple_self_signed(vec!["cover.test".into()]).unwrap();
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP384R1];
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
+            .with_protocol_versions(&[version])
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
@@ -291,8 +294,7 @@ mod tests {
         peer.write_all(&answer).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn hello_retry_error_names_the_remedies() {
+    async fn error_from(version: &'static rustls::SupportedProtocolVersion) -> std::io::Error {
         let mut public_key = [0; 32];
         public_key[0] = 9;
         let handler = RealityClientHandler::new(
@@ -306,9 +308,21 @@ mod tests {
         let (stream, mut peer) = tokio::io::duplex(65536);
         let (result, ()) = tokio::join!(
             handler.setup_client_stream_common(Box::new(stream)),
-            retry_answer(&mut peer)
+            cover_answer(&mut peer, version)
         );
-        let error = result.err().unwrap();
+        result.err().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_tls12_cover_site_is_reported_as_such() {
+        let error = error_from(&rustls::version::TLS12).await.to_string();
+        assert!(error.contains("TLS 1.3"), "{error}");
+        assert!(!error.contains("X25519"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn hello_retry_error_names_the_remedies() {
+        let error = error_from(&rustls::version::TLS13).await;
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
         for text in ["cover site", "client_hello: rustls"] {
             assert!(error.to_string().contains(text), "{error}");

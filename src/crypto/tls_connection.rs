@@ -78,7 +78,20 @@ impl TlsConnection {
         match connection.process_new_packets() {
             Ok(state) => Ok(state.plaintext_bytes_to_read()),
             Err(error) if self.reality => {
-                let error = tls_error(error);
+                // rustls reports a HelloRetryRequest and an answer without the client's
+                // session ID alike, but settles on TLS 1.3 before the former.
+                let error = if error == rustls::PeerIncompatible::RealityUnsupported.into()
+                    && !self.server
+                    && connection.protocol_version().is_none()
+                {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the server did not repeat the session ID, which TLS 1.3 requires; \
+                         REALITY needs a cover site that supports TLS 1.3",
+                    )
+                } else {
+                    tls_error(error)
+                };
                 self.failed = Some(error.kind());
                 // A failed REALITY connection must expose neither plaintext nor queued alerts.
                 self.inner = None;
