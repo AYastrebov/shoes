@@ -12,6 +12,8 @@ use rustls::compress::CertDecompressor;
 use rustls::crypto::SupportedKxGroup;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+mod alps_tests;
 mod chrome;
 mod decompress;
 mod firefox;
