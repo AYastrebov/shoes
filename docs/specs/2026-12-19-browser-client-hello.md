@@ -116,7 +116,7 @@ grows by 345 KB (1.1%). Mobile builds and their size are not checked.
 In, by milestone:
 
 1. REALITY client with `chrome`, as the default.
-2. REALITY client with `firefox` and `safari`.
+2. REALITY client with `firefox`.
 3. Ordinary TLS clients, including WebSocket, XHTTP and AnyTLS over TLS, opt-in.
 
 Out:
@@ -137,7 +137,7 @@ Out:
 ```yaml
 protocol:
   type: reality
-  client_hello: chrome   # chrome (default) | firefox | rustls; safari later
+  client_hello: chrome   # chrome (default) | firefox | rustls
 ```
 
 - `client_hello`, not `fingerprint`: `server_fingerprints` and
@@ -223,7 +223,7 @@ New module `src/client_hello/`:
 - `profile.rs`: the declarative profile type, with constant extension bodies or a
   "fill in" marker, and its encoder, which implements the trait. GREASE and
   shuffling are one switch: Chrome uses both, Firefox neither.
-- `chrome.rs` and `firefox.rs`, later `safari.rs`.
+- `chrome.rs` and `firefox.rs`.
 - `decompress.rs`: certificate decompression.
 
 Filling rules for Chrome:
@@ -257,7 +257,7 @@ and reports an authentication failure.
 
 ### Certificate decompression
 
-Chrome advertises brotli, Safari zlib, Firefox zlib, brotli and zstd. REALITY
+Chrome advertises brotli, Firefox zlib, brotli and zstd. REALITY
 servers send their own certificate uncompressed, but a shaped client that
 reaches the real cover site may receive a compressed one and must still report
 that the server is not REALITY.
@@ -315,6 +315,8 @@ Beyond the hook, this needs:
   computed. That does not exist, so shaped connections do not resume.
 - **`key_exchange_groups`.** Same rule as `cipher_suites`: an explicit list
   conflicts with a browser profile.
+- **Ed25519 certificates.** Browsers do not offer that signature scheme, so a
+  self-hosted server with such a certificate works only with `rustls`. Document it.
 - **TLS 1.2 servers.** Browser profiles advertise suites rustls lacks. Document
   that old servers may pick one and fail.
 

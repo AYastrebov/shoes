@@ -298,6 +298,42 @@ fn browsers_complete_handshakes_over_loopback() {
     }
 }
 
+#[test]
+fn ed25519_certificates_need_the_library_hello() {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let server_config = Arc::new(
+        shoes_test_support::tls::server_builder(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap(),
+    );
+    for (browser, accepted) in [
+        (ClientHello::Chrome, false),
+        (ClientHello::Firefox, false),
+        (ClientHello::Rustls, true),
+    ] {
+        let config = Arc::new(client_config(browser, &[], false));
+        let mut client =
+            rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
+        let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+        let mut wire = Vec::new();
+        client.write_tls(&mut wire).unwrap();
+        server.read_tls(&mut &wire[..]).unwrap();
+        assert_eq!(
+            server.process_new_packets().is_ok(),
+            accepted,
+            "{browser:?}"
+        );
+    }
+}
+
 /// Marks a ServerHello as a HelloRetryRequest.
 const RETRY_RANDOM: [u8; 32] = [
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,

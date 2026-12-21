@@ -137,6 +137,10 @@ A browser profile also has these limits:
 - The hello offers some things shoes cannot do. A TLS 1.2 server that picks a
   CBC or RSA key exchange suite fails the handshake. So does a server that asks
   for P-521, which only `firefox` offers.
+- Servers with an Ed25519 certificate fail the handshake, because browsers do not
+  accept Ed25519 signatures. This includes self-signed certificates that are pinned
+  with `server_fingerprints` or used with `verify: false`. Use an ECDSA or RSA
+  certificate, or `client_hello: rustls`.
 - `firefox` also offers record size limits and delegated credentials, which are
   not implemented. A server that asks for smaller records, or signs with a
   delegated credential, fails the connection; use `chrome` or `rustls` for it.

@@ -123,6 +123,7 @@ protocol:
 
 - 不恢复会话：每个连接都是完整握手。
 - ClientHello 提供了一些 shoes 无法实现的内容。选择 CBC 或 RSA 密钥交换套件的 TLS 1.2 服务器会导致握手失败。要求 P-521（仅 `firefox` 提供）的服务器也一样。
+- 使用 Ed25519 证书的服务器会导致握手失败，因为浏览器不接受 Ed25519 签名。通过 `server_fingerprints` 固定或配合 `verify: false` 使用的自签名证书也不例外。请改用 ECDSA 或 RSA 证书，或使用 `client_hello: rustls`。
 - `firefox` 还提供记录大小限制和委托凭证（delegated credentials），但均未实现。要求更小记录或使用委托凭证签名的服务器会导致连接失败；请对其使用 `chrome` 或 `rustls`。
 
 浏览器配置随 shoes 版本跟进当前的浏览器版本。
