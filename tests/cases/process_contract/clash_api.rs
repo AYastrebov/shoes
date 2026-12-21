@@ -191,7 +191,11 @@ async fn frame(ws: &mut hyper_tungstenite::WebSocketStream<TcpStream>) -> Value 
 }
 
 async fn egress(marker: u8) -> (SocketAddr, AbortOnDropHandle<()>) {
-    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    egress_on_port(marker, 0).await
+}
+
+async fn egress_on_port(marker: u8, port: u16) -> (SocketAddr, AbortOnDropHandle<()>) {
+    let listener = TcpListener::bind(("0.0.0.0", port)).await.unwrap();
     let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
     let task = tokio::spawn(async move {
         let mut sessions = tokio::task::JoinSet::new();
@@ -331,6 +335,15 @@ impl Fixture {
             .1["now"]
             .clone()
     }
+    async fn wait_selected(&self, name: &str) {
+        timeout(Duration::from_secs(10), async {
+            while self.selected().await != name {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
     async fn select(&self, name: &str) {
         assert_eq!(
             api(self.api, "PUT", "/proxies/outbound", json!({"name":name}))
@@ -439,6 +452,57 @@ async fn background_url_test_rounds_fill_member_history() {
     assert_eq!(proxies["east"]["history"][0]["delay"], 0);
     assert!(proxies["west"]["history"][0]["delay"].as_u64().unwrap() > 0);
     assert_eq!(proxies["outbound"]["now"], "west");
+    fixture.stop(&mut process).await;
+}
+
+#[tokio::test]
+async fn fallback_follows_the_first_healthy_member_and_returns_to_it() {
+    let mut fixture = Fixture::new().await;
+    let group = fixture.outbound_mut();
+    group.as_object_mut().unwrap().remove("default");
+    group["type"] = json!("fallback");
+    group["url"] = json!("http://probe.invalid/");
+    group["interval"] = json!(1);
+    group["timeout"] = json!(500);
+    group["lazy"] = json!(false);
+    let east: SocketAddr = group["client_chains"][0]["chain"][0]["address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut process = fixture.start().await;
+    fixture.wait_selected("east").await;
+    let _preferred = flow(fixture.entry, b'E').await;
+
+    drop(fixture._egress.remove(0));
+    fixture.wait_selected("west").await;
+    let mut moved = flow(fixture.entry, b'W').await;
+    let proxies = api(fixture.api, "GET", "/proxies", Value::Null).await.1["proxies"].take();
+    let group = &proxies["outbound"];
+    assert_eq!(group["type"], "Fallback");
+    assert_eq!(group["all"], json!(["east", "west"]));
+    let last = |name: &str| {
+        proxies[name]["history"].as_array().unwrap().last().unwrap()["delay"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(last("east"), 0);
+    assert!(last("west") > 0);
+    let (status, _) = api(
+        fixture.api,
+        "PUT",
+        "/proxies/outbound",
+        json!({"name":"east"}),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    let (_, revived) = egress_on_port(b'E', east.port()).await;
+    fixture._egress.push(revived);
+    fixture.wait_selected("east").await;
+    let _returned = flow(fixture.entry, b'E').await;
+    // The open flow stays on the member it started on.
+    check_flow(&mut moved, b'W').await;
     fixture.stop(&mut process).await;
 }
 
