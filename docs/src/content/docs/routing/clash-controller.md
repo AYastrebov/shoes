@@ -60,7 +60,7 @@ named member or referenced group; inline clients, pool wrappers, and multi-hop
 members require `name`. See [whole-path groups](/routing/groups/#client-group) for naming,
 `Relay` nodes, and alternatives with different hop counts.
 The group discriminant is `type`: `round-robin` (the default), `selector`,
-or `url-test`. The removed `strategy` field and unknown types are errors.
+`url-test`, or [`fallback`](#fallback-groups). The removed `strategy` field and unknown types are errors.
 Round-robin weights immediate alternatives rather than flattened leaves;
 duplicate membership and existing UDP filtering are preserved. A selected
 branch without UDP support fails new UDP flows instead of silently falling back.
@@ -107,8 +107,8 @@ Literal URL addresses denied by probe policy (including loopback, link-local,
 multicast, unspecified, and synthetic benchmark addresses) are configuration errors.
 Locally resolved hostnames are subject to the same destination policy at probe time.
 Literal URLs overlapping configured or retained fake-IP ranges are also rejected.
-`default` is selector-only. `url`, `interval`, `timeout`, `tolerance`, and `lazy`
-are url-test-only. Members must be nonempty and distinct; references to nested
+`default` is selector-only and `tolerance` is url-test-only. `url`, `interval`,
+`timeout`, and `lazy` apply to `url-test` and `fallback`. Members must be nonempty and distinct; references to nested
 groups are supported. Explicit names are recommended for automatic inline members.
 
 Selection uses the fastest fresh healthy result for the configured URL, among
@@ -191,6 +191,53 @@ chains declared as members are probed end to end. External caller prefixes and
 suffixes are not tested. URL-test groups are not supported by FFI.
 Probe connectors have separate round-robin counters, so probes never advance
 forwarding counters.
+
+### Fallback groups
+
+A `fallback` group sends new connections through the first member, in configuration
+order, that passes its checks. When a better-ranked member passes again, new
+connections return to it. Delay does not matter. `direct` can be a member, for
+example as a last resort. See the [fallback example](/examples/fallback/) for a
+complete file.
+
+```yaml
+- client_group: with-backup
+  type: fallback
+  url: "https://probe.example.com/generate_204"
+  interval: 300       # seconds, 1..86400
+  timeout: 5000       # milliseconds, 1..60000, no longer than interval
+  lazy: true
+  client_chains:
+    - chain:
+        - name: primary
+          address: "primary.example.com:1080"
+          protocol: {type: socks}
+    - chain:
+        - name: backup
+          address: "backup.example.com:1080"
+          protocol: {type: socks}
+    - chain: [direct]
+```
+
+Only `url` is required; the values above are the other defaults. `tolerance` is an
+error. Checks, `lazy`, rechecks after connection errors, limits, UDP eligibility, and
+API reporting work as described above for `url-test`, with `type: Fallback` in the
+controller. Only the choice differs:
+
+- A member is healthy if its latest check succeeded, however old that check is.
+  Results still expire for the reported `health`, but not for the choice. Otherwise
+  the check that wakes an idle group would send connections to whichever member
+  answers first.
+- A member that has not been checked yet is passed over as soon as another one is
+  healthy. Until the first result arrives, new connections use the first eligible member.
+- When every member is down, new connections keep using the last chosen one, or
+  the first eligible one if none was chosen. The group never blocks traffic by itself
+  and never adds `direct` on its own.
+
+Expect failover within about `interval + timeout`, or `timeout` plus a second when
+a connection through the group fails first. Open connections stay on the member they
+started on, both after a failure and after the preferred member returns. An HTTP
+check does not show that UDP works.
 
 ## Persistence
 
@@ -282,7 +329,7 @@ are exempt from header idle expiry and have bounded queues/write deadlines.
 Responses are limited to 32 MiB. An oversized connection snapshot closes its
 WebSocket with code 1009 and reason `response exceeds 32 MiB`; tracking continues
 without truncating the connection list.
-Configuring a controller, `cache_file_path`, or any selector/url-test group enables the
+Configuring a controller, `cache_file_path`, or any selector/url-test/fallback group enables the
 catalog and its 16,384-node limit. Names must be nonempty, unique, at most 256
 bytes, and contain no control characters. `DIRECT`, `REJECT`, and
 `GLOBAL` are reserved. Configuration preparation rejects `/rules` or base

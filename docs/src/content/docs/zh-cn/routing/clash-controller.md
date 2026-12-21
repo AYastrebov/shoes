@@ -37,7 +37,7 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
           protocol: {type: socks}
 ```
 
-规则继续使用 `client_chain: outbound`。选择器选择直接命名的成员或引用的组；内联客户端、池包装和多跳成员必须具有 `name`。命名规则、`Relay` 节点和不同跳数的备选路径见[完整路径组](/zh-cn/routing/groups/#client-group)。组的类型字段为 `type`：`round-robin`（默认值）、`selector` 或 `url-test`。已移除的 `strategy` 字段和未知类型都会报错。轮询按直接备选项分配权重，而不是将叶节点展平；重复成员和现有 UDP 过滤行为保持不变。不支持 UDP 的选定分支会使新 UDP 流失败，而不是静默回退。选择更改仅影响新流；现有流、UDP 目的地、DNS 连接和 WireGuard 关联保持固定，直到重新打开。可选的客户端和服务器/TUN `name` 字段提供稳定的仪表板身份。自动生成的匿名名称仅在定义位置不变时保持稳定。
+规则继续使用 `client_chain: outbound`。选择器选择直接命名的成员或引用的组；内联客户端、池包装和多跳成员必须具有 `name`。命名规则、`Relay` 节点和不同跳数的备选路径见[完整路径组](/zh-cn/routing/groups/#client-group)。组的类型字段为 `type`：`round-robin`（默认值）、`selector`、`url-test` 或 [`fallback`](#fallback-groups)。已移除的 `strategy` 字段和未知类型都会报错。轮询按直接备选项分配权重，而不是将叶节点展平；重复成员和现有 UDP 过滤行为保持不变。不支持 UDP 的选定分支会使新 UDP 流失败，而不是静默回退。选择更改仅影响新流；现有流、UDP 目的地、DNS 连接和 WireGuard 关联保持固定，直到重新打开。可选的客户端和服务器/TUN `name` 字段提供稳定的仪表板身份。自动生成的匿名名称仅在定义位置不变时保持稳定。
 
 未命名的内联客户端使用 `client-N-M` 作为目录标识，但 `address` 和 `bind_interface` 均未设置的直连客户端使用 `DIRECT`。为每个客户端设置 `name` 可提供易读标签；为外层链命名不会重命名其中的客户端。
 
@@ -64,7 +64,7 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
           protocol: {type: socks}
 ```
 
-`url-test`只需要`url`；上面的值是其他默认值。探测策略拒绝的文字 URL 地址（包括环回、链路本地、多播、未指定和综合基准地址）是配置错误。本地解析的主机名在探测时遵循相同的目标策略。与配置或保留的假 IP 范围重叠的文字 URL 也会被拒绝。 `default` 仅是选择器。 `url`、`interval`、`timeout`、`tolerance` 和 `lazy` 仅用于 url 测试。成员必须是非空且不同的；支持对嵌套组的引用。建议为自动内联成员使用显式名称。
+`url-test`只需要`url`；上面的值是其他默认值。探测策略拒绝的文字 URL 地址（包括环回、链路本地、多播、未指定和综合基准地址）是配置错误。本地解析的主机名在探测时遵循相同的目标策略。与配置或保留的假 IP 范围重叠的文字 URL 也会被拒绝。 `default` 仅用于选择器，`tolerance` 仅用于 `url-test`。`url`、`interval`、`timeout` 和 `lazy` 用于 `url-test` 和 `fallback`。成员必须是非空且不同的；支持对嵌套组的引用。建议为自动内联成员使用显式名称。
 
 选择对配置的 URL 使用符合该跃点和传输条件的成员中最快的新鲜健康结果。健康的现任成员将保持选中状态，除非另一个成员将其延迟改善超过 `tolerance`。 TCP和UDP有单独的现任；即使其最快的 TCP 成员不支持 UDP，自动组也可以选择支持 UDP 的替代方案。嵌套手动选择器仍然限制资格，中间链跳只需要 TCP 支持。更改选择会影响新连接，而不是已建立的流或关联。
 
@@ -79,6 +79,38 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
 控制器报告 `type: URLTest`、组的 TCP `now`、可选 `udpNow`、`testUrl` 和选定成员的 `health`（`unprobed`、`healthy`、`dead` 或 `stale`）。只有新鲜健康结果的 `alive` 为 true。自动组不接受手动选择 PUT；自动选择既不固定也不持久化。叶节点历史仍限于每个 URL 十个样本、最多八个 URL。自动选择保留配置 URL 的样本，不受 API 历史淘汰影响。配置 URL 的完整预算 API 尝试时间戳也不会被淘汰；其他尝试 URL 对每个成员分别在过滤和未过滤探测中限制为八个。
 
 同一 URL 测试组的所有引用共享样本以及 TCP/UDP 当前成员。不存在路由上下文、每处引用独立的探测轮次或上下文采样器。转发和仪表板选择查询同一组状态，并受各调用者的传输能力筛选约束。仪表板读取不会改变转发的当前成员。任何有效的手动选择器更改都会清空所有 URL 测试样本及当前成员，并使在途结果失效，即使组与该选择器无关。选择相同的有效选项则保留样本。组会重新到期，但必须等待活动轮次结束；不维护选择器依赖图。外围路由选择不会产生额外的健康状态身份。声明为成员的完整链会接受端到端探测；外部调用者添加的前置和后置路径不在探测范围内。FFI 不支持 URL 测试组。探测连接器使用独立的轮询计数器，因此探测不会推进转发计数器。
+
+<a id="fallback-groups"></a>
+### 故障转移组
+
+`fallback` 组按配置顺序，让新连接使用第一个通过检查的成员。排名更靠前的成员再次通过检查后，新连接会回到该成员。延迟不影响选择。`direct` 可以作为成员，例如用作最后的选择。完整文件请参阅[故障转移示例](/zh-cn/examples/fallback/)。
+
+```yaml
+- client_group: with-backup
+  type: fallback
+  url: "https://probe.example.com/generate_204"
+  interval: 300       # seconds, 1..86400
+  timeout: 5000       # milliseconds, 1..60000, no longer than interval
+  lazy: true
+  client_chains:
+    - chain:
+        - name: primary
+          address: "primary.example.com:1080"
+          protocol: {type: socks}
+    - chain:
+        - name: backup
+          address: "backup.example.com:1080"
+          protocol: {type: socks}
+    - chain: [direct]
+```
+
+只有 `url` 是必填项；上面的其他值均为默认值。设置 `tolerance` 会报错。检查、`lazy`、连接错误后的重新检查、限制、UDP 筛选和 API 报告均与上文的 `url-test` 相同，控制器中显示 `type: Fallback`。只有选择方式不同：
+
+- 只要成员最近一次检查成功，无论过去多久，都视为健康。结果过期只影响报告的 `health`，不影响选择。否则，唤醒空闲组的那次检查会把连接交给最先响应的成员。
+- 一旦有其他成员健康，尚未检查过的成员就会被跳过。在第一个结果到达之前，新连接使用第一个符合条件的成员。
+- 所有成员都不可用时，新连接继续使用上次选中的成员；若从未选中过，则使用第一个符合条件的成员。该组本身不会阻断流量，也不会自行添加 `direct`。
+
+故障转移通常在约 `interval + timeout` 内完成；若先有连接经该组失败，则约为 `timeout` 加一秒。无论是成员失败还是首选成员恢复，已打开的连接都留在原来的成员上。HTTP 检查不能证明 UDP 可用。
 
 <a id="persistence"></a>
 ## 持久化

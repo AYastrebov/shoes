@@ -34,4 +34,4 @@ client_chain:
           user_id: "uuid"
 ```
 
-对于`client_chains`、组引用和`pool:`跳数，请参见[路由规则](/zh-cn/routing/rules/#client-chains)。在[客户端组](/zh-cn/routing/groups/#client-group)下定义命名组； `selector` 和 `url-test` 的选择请参见[控制器和选择器](/zh-cn/routing/clash-controller/)页面。
+对于`client_chains`、组引用和`pool:`跳数，请参见[路由规则](/zh-cn/routing/rules/#client-chains)。在[客户端组](/zh-cn/routing/groups/#client-group)下定义命名组； `selector`、`url-test` 和 `fallback` 的选择请参见[控制器和选择器](/zh-cn/routing/clash-controller/)页面。

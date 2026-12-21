@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added `type: fallback` client groups. New connections use the first member, in configuration order, whose latest check succeeded, and return to a better-ranked member once it passes again. The groups share the probes, `lazy` checks and API reporting of `url-test`, take `url`, `interval`, `timeout` and `lazy`, and keep using the last member when all are down. This is not the `health_check` syntax removed after v0.3.6, which is still rejected. See [fallback groups](https://shoes-rs.github.io/routing/clash-controller/#fallback-groups).
 - Client protocols now reject unknown fields, as `type: tls` already did. A misspelled option, or one on the wrong layer such as `client_hello` on `type: websocket`, was silently ignored before and is now a configuration error. This affects `http`, `socks`, `vless`, `trojan`, `reality`, `websocket`, `anytls`, `naiveproxy`, `direct` and `portforward` clients.
 - Clash API delay tests of single nodes now wait for a free probe slot within their timeout. Testing more than 16 nodes at once used to fail the rest immediately with 503.
 - Clash API connections to a bare address now report the sniffed name in `metadata.host`, which was empty. `sniffHost` is unchanged.

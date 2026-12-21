@@ -48,8 +48,8 @@ the outer policy's `client_chain`, which routes matched traffic. Both
 be `system`, an IP-based DNS URL, or a named DNS group. Target and proxy hostnames
 use this resolver; failed refresh routing never falls back to direct. Automatic
 refresh uses the active generation's DNS, proxy clients, and selector choices.
-Named groups retain their round-robin, selector, or URL-test policies and pin one
-complete path per connection attempt. Hosts with several resolved addresses may
+Named groups retain their round-robin, selector, URL-test, or fallback policies and
+pin one complete path per connection attempt. Hosts with several resolved addresses may
 try a different path for each address. The stricter missing-content bootstrap
 rules below still apply.
 

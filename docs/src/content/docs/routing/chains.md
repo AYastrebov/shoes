@@ -39,5 +39,5 @@ client_chain:
 For `client_chains`, group references, and `pool:` hops, see
 [routing rules](/routing/rules/#client-chains). Define named groups under
 [client groups](/routing/groups/#client-group); see the
-[controller and selectors](/routing/clash-controller/) page for `selector` and
-`url-test` selection.
+[controller and selectors](/routing/clash-controller/) page for `selector`,
+`url-test`, and `fallback` selection.
