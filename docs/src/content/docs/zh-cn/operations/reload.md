@@ -21,7 +21,7 @@ description: "shoes热重载配置。"
 
 如果普通重载激活失败，shoes 会停止候选服务并恢复之前的配置，包括控制状态、资源限制、DNS 所有权和证书工作人员。成功的回滚使进程保持运行；如果回滚也失败，shoes 将以状态 1 退出，而不是服务部分生成。当旧监听器退出时，现有的 TCP 连接开始耗尽，最多可达 `global_settings.reload_grace_secs`。回滚后该截止日期仍然适用。
 
-自动重载及回滚时，配置未变的直连出站 [WireGuard](/zh-cn/protocols/wireguard/) 设备及其现有流可继续运行。对等方丢失会话状态时，可发送 SIGHUP 重启所有 WireGuard 设备。TUN、QUIC 和其他 WireGuard 设备在重载时会重启。回滚无法恢复已断开的会话。
+自动重载及回滚时，配置未变的直连出站 [WireGuard](/zh-cn/protocols/wireguard/) 设备及其现有流可继续运行。对等方丢失会话状态时，可发送 SIGHUP 重启所有 WireGuard 设备。TUN、QUIC 和其他 WireGuard 设备在重载时会重启。[由主机配置的 TUN](/zh-cn/config/tun/#host-configured-linux-device) 会重启协议栈，但设备保持打开，因此主机的地址和路由得以保留。回滚无法恢复已断开的会话。
 
 在[托管 TUN 恢复](/zh-cn/config/tun/)期间，重载激活失败会让工作线程保持暂停，并安排在两秒后重试已接受的配置。每次恢复尝试都会在引导解析或 DNS 准备之前恢复已接受的资源限制和时钟，包括准备修正配置的重载；丢弃候选配置时不会立即恢复。修正配置的重载会在工作线程启动后再次检查底层网络，然后才发布控制器配置代次并开放 TCP/Unix 连接接入。如果检查发现底层网络再次变化，重载会保持待处理状态，并在恢复能够继续时重试，无需再次编辑文件或发送 SIGHUP。
 

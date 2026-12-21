@@ -246,6 +246,11 @@ pub struct TunRecord<R, D> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
 
+    /// Opens `device_name` and leaves its address, MTU and link state to the host (Linux only).
+    /// The device stays open across reloads, so host-owned addresses and routes survive them.
+    #[serde(default, skip_serializing_if = "super::common::is_false")]
+    pub external_configuration: bool,
+
     /// Raw file descriptor for the TUN device (iOS/Android).
     /// - **Android**: from `VpnService.Builder.establish()`
     /// - **iOS**: from `NEPacketTunnelProvider.packetFlow`

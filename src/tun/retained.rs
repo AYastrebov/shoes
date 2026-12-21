@@ -11,8 +11,20 @@ pub(crate) struct RetainedDevice {
 }
 
 impl RetainedDevice {
+    /// Creates a device that must not exist yet.
     #[cfg(target_os = "linux")]
     pub(crate) fn create(name: &str, requested_offload: Option<bool>) -> io::Result<Self> {
+        Self::open(name, requested_offload, true)
+    }
+
+    /// Opens a device the host configures, attaching to it when the host created it first.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attach(name: &str, requested_offload: Option<bool>) -> io::Result<Self> {
+        Self::open(name, requested_offload, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open(name: &str, requested_offload: Option<bool>, exclusive: bool) -> io::Result<Self> {
         if name.is_empty() || name.len() >= libc::IFNAMSIZ || name.as_bytes().contains(&0) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -32,7 +44,7 @@ impl RetainedDevice {
             // EXCL prevents accidentally attaching to a device created after preflight.
             request.ifr_ifru.ifru_flags = (libc::IFF_TUN
                 | libc::IFF_NO_PI
-                | libc::IFF_TUN_EXCL
+                | if exclusive { libc::IFF_TUN_EXCL } else { 0 }
                 | if offload { libc::IFF_VNET_HDR } else { 0 })
                 as libc::c_short;
             if unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF, &mut request) } < 0 {
@@ -48,7 +60,7 @@ impl RetainedDevice {
         };
         match create(requested_offload.unwrap_or(true)) {
             Err(error) if requested_offload.is_none() => {
-                log::warn!("Managed TUN offload unavailable: {error}; trying ordinary packets");
+                log::warn!("TUN {name} offload unavailable: {error}; trying ordinary packets");
                 create(false)
             }
             result => result,
@@ -57,5 +69,54 @@ impl RetainedDevice {
 
     pub(super) fn duplicate(&self) -> io::Result<OwnedFd> {
         self.fd.try_clone()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn index(name: &str) -> u32 {
+        let name = std::ffi::CString::new(name).unwrap();
+        unsafe { libc::if_nametoindex(name.as_ptr()) }
+    }
+
+    fn persist(device: &RetainedDevice, enabled: bool) {
+        let enabled = libc::c_ulong::from(enabled);
+        assert_eq!(
+            unsafe { libc::ioctl(device.fd.as_raw_fd(), libc::TUNSETPERSIST, enabled) },
+            0
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CAP_NET_ADMIN and /dev/net/tun"]
+    fn attach_adopts_a_device_the_host_created_and_create_refuses_it() {
+        let name = format!("shr{:08x}", rand::random::<u32>());
+        // A persistent device outlives its creator, as one made by `ip tuntap add` does.
+        let host = RetainedDevice::attach(&name, Some(false)).unwrap();
+        persist(&host, true);
+        let created = index(&name);
+        drop(host);
+        assert_eq!(index(&name), created);
+
+        assert!(RetainedDevice::create(&name, Some(false)).is_err());
+        for offload in [Some(false), Some(true), None] {
+            let device = RetainedDevice::attach(&name, offload).unwrap();
+            assert_eq!(index(&name), created);
+            assert_eq!(device.offload, offload != Some(false));
+            // One reader at a time: a second process cannot take the packets.
+            assert!(RetainedDevice::attach(&name, offload).is_err());
+            // Each stack reads through a duplicate, which keeps the device attached.
+            let stack = device.duplicate().unwrap();
+            drop(device);
+            assert!(RetainedDevice::attach(&name, offload).is_err());
+            drop(stack);
+        }
+
+        let device = RetainedDevice::attach(&name, Some(false)).unwrap();
+        persist(&device, false);
+        drop(device);
+        assert_eq!(index(&name), 0);
     }
 }

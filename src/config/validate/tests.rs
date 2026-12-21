@@ -1779,6 +1779,85 @@ async fn test_tun_config_with_device_fd() {
 }
 
 #[tokio::test]
+async fn external_configuration_names_a_device_and_leaves_its_addressing_to_the_host() {
+    let validate = |tuns: serde_json::Value| async move {
+        let configs: Vec<Config> = serde_json::from_value(tuns).unwrap();
+        validate_configs_test(configs).await
+    };
+    let external = serde_json::json!({"device_name": "opkgtun0", "external_configuration": true});
+    let result = validate(serde_json::json!([external])).await;
+    if !cfg!(target_os = "linux") {
+        assert_eq!(
+            result.err().unwrap().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        return;
+    }
+    match &result.unwrap()[0] {
+        ResolvedConfig::TunServer(tun) => {
+            assert!(tun.external_configuration);
+            assert_eq!(tun.address, None);
+        }
+        _ => panic!("expected a TUN config"),
+    }
+
+    // Without the option an address is still required: the device would come up unaddressed.
+    let error = validate(serde_json::json!([{"device_name": "opkgtun0"}]))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("external_configuration"),
+        "{error}"
+    );
+
+    for (field, value) in [
+        ("address", serde_json::json!("172.18.0.1")),
+        ("netmask", serde_json::json!("255.255.255.252")),
+        ("destination", serde_json::json!("172.18.0.2")),
+        ("device_fd", serde_json::json!(42)),
+        ("packet_information", serde_json::json!(true)),
+        ("auto_route", serde_json::json!(true)),
+        ("device_name", serde_json::Value::Null),
+        ("device_name", serde_json::json!("")),
+        ("device_name", serde_json::json!("sixteen-byte-nam")),
+        ("device_name", serde_json::json!("opkg/tun0")),
+        ("device_name", serde_json::json!("opkg tun0")),
+    ] {
+        let mut config = external.clone();
+        config[field] = value.clone();
+        let error = validate(serde_json::json!([config])).await.err();
+        assert!(
+            error
+                .as_ref()
+                .is_some_and(|error| error.to_string().contains("external_configuration")),
+            "{field}={value}: {error:?}"
+        );
+    }
+
+    // One open device cannot feed two stacks, whichever way the second one names it.
+    for second in [
+        external.clone(),
+        serde_json::json!({"device_name": "opkgtun0", "address": "172.18.0.1"}),
+    ] {
+        let error = validate(serde_json::json!([external, second]))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("more than once"), "{error}");
+    }
+    // A descriptor-backed TUN only uses the name as a label.
+    validate(serde_json::json!([external, {"device_name": "opkgtun0", "device_fd": 42}]))
+        .await
+        .unwrap();
+    validate(
+        serde_json::json!([external, {"device_name": "opkgtun1", "external_configuration": true}]),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn test_tun_config_defaults() {
     let yaml = r#"
 - device_name: "tun0"
@@ -1818,6 +1897,7 @@ async fn test_tun_icmp_requires_tcp() {
         resource_limits: Default::default(),
         packet_information: None,
         device_name: Some("tun0".to_string()),
+        external_configuration: false,
         device_fd: None,
         address: Some("10.0.0.1".parse().unwrap()),
         netmask: None,

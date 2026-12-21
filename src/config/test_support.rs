@@ -319,6 +319,7 @@ impl Inline for ResolvedTunConfig {
             resource_limits: source.resource_limits,
             packet_information: source.packet_information,
             device_name: source.device_name,
+            external_configuration: source.external_configuration,
             device_fd: source.device_fd,
             address: source.address,
             netmask: source.netmask,

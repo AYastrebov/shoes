@@ -431,6 +431,7 @@ pub(super) fn create_server_configs_with_memory(
         validate_dns_group_ref(&dns, &group_names, "server config")?;
         result.push(ResolvedConfig::TunServer(config));
     }
+    validate_external_tun_names(&result)?;
     crate::desktop::validate_config(&result)?;
     if result
         .iter()
@@ -2569,6 +2570,32 @@ fn resolve_tls_server(
     })
 }
 
+/// A device kept open across reloads has one owner: a second stack would split its packets.
+fn validate_external_tun_names(configs: &[ResolvedConfig]) -> std::io::Result<()> {
+    let created = || {
+        configs.iter().filter_map(|config| match config {
+            ResolvedConfig::TunServer(tun) if tun.device_fd.is_none() => Some(tun),
+            _ => None,
+        })
+    };
+    for tun in created().filter(|tun| tun.external_configuration) {
+        if created()
+            .filter(|other| other.device_name == tun.device_name)
+            .count()
+            > 1
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "TUN device '{}' is configured more than once",
+                    tun.device_name.as_deref().unwrap_or_default()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates a TUN configuration.
 fn resolve_tun_config(
     config: TunConfig,
@@ -2596,16 +2623,54 @@ fn resolve_tun_config(
         ));
     }
 
+    if config.external_configuration {
+        if !cfg!(target_os = "linux") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "TUN external_configuration is supported only on Linux",
+            ));
+        }
+        let name = config.device_name.as_deref().unwrap_or_default();
+        // Mirrors the kernel's interface name rules, so a typo fails here and not at startup.
+        if name.is_empty()
+            || name.len() >= 16
+            || name == "."
+            || name == ".."
+            || name
+                .bytes()
+                .any(|byte| byte == 0 || b"/:".contains(&byte) || byte.is_ascii_whitespace())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "TUN external_configuration requires a 'device_name' that is a valid interface name of 1-15 bytes",
+            ));
+        }
+        // The host owns the interface: nothing here may assign or describe its addressing.
+        if config.device_fd.is_some()
+            || config.auto_route
+            || config.address.is_some()
+            || config.netmask.is_some()
+            || config.destination.is_some()
+            || config.packet_information == Some(true)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "TUN external_configuration excludes 'device_fd', 'auto_route', 'address', 'netmask', 'destination' and 'packet_information'",
+            ));
+        }
+    }
+
     // Validate that we have either Linux config (device_name/address) or mobile config (device_fd)
     #[cfg(target_os = "linux")]
     {
         if !config.auto_route
             && config.device_fd.is_none()
-            && (config.device_name.is_none() || config.address.is_none())
+            && (config.device_name.is_none()
+                || (config.address.is_none() && !config.external_configuration))
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "TUN on Linux requires either 'device_fd' or both 'device_name' and 'address'",
+                "TUN on Linux requires 'device_fd', or 'device_name' with either 'address' or 'external_configuration'",
             ));
         }
     }
@@ -2651,6 +2716,7 @@ fn resolve_tun_config(
         resource_limits: config.resource_limits,
         packet_information: config.packet_information,
         device_name: config.device_name,
+        external_configuration: config.external_configuration,
         device_fd: config.device_fd,
         address: config.address,
         netmask: config.netmask,

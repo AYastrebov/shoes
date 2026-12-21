@@ -12,6 +12,10 @@ address: string                # Device IP address (e.g., "10.0.0.1")
 netmask: string?               # Netmask (e.g., "255.255.255.0")
 destination: string?           # Gateway/destination (Linux only)
 
+# Linux: Open a device that the host configures
+device_name: string
+external_configuration: true   # Host owns address, MTU and link state; see below
+
 # iOS/Android: Use existing file descriptor
 device_fd: int                 # FD from VpnService (Android) or NEPacketTunnelProvider (iOS)
 
@@ -27,7 +31,7 @@ rules: [RuleConfig]
 ```
 
 **Platform notes:**
-- **Linux**: Requires root or `CAP_NET_ADMIN`. Creates device with specified name/address.
+- **Linux**: Requires root or `CAP_NET_ADMIN`. Creates device with specified name/address, or opens a [host-configured device](#host-configured-linux-device).
 - **Android**: Use `device_fd` from `VpnService.Builder.establish()`. Routes configured via VpnService.
 - **iOS**: Use `device_fd` from `NEPacketTunnelProvider.packetFlow`.
 
@@ -105,6 +109,38 @@ does not configure routes in the host VPN service.
             type: vless
             user_id: "uuid"
 ```
+
+### Host-Configured Linux Device
+
+`external_configuration: true` makes shoes open `device_name` and do nothing
+else to it: it assigns no address, leaves the MTU alone and does not bring the
+link up. Use it where router firmware or a network manager owns the interface
+and installs its addresses and routes. shoes creates the device when it does
+not exist and attaches to it when the host created a persistent one first.
+
+```yaml
+- device_name: opkgtun0
+  external_configuration: true
+  mtu: 1500
+  sniff: true
+  rules: allow-all-direct
+```
+
+Set `mtu` to the MTU the host gives the interface: it sizes the packets the
+stack sends and accepts.
+
+The device stays open across [reloads](/operations/reload/), including SIGHUP,
+so its interface index, addresses and routes survive them. The stack itself
+restarts, which closes the connections passing through it. Removing the entry
+closes the device. A reload that changes `external_configuration` or
+`segmentation_offload` for an open device is rejected, because the device would
+have to be reopened: restart shoes to apply it.
+
+The option excludes `address`, `netmask`, `destination`, `device_fd`,
+`packet_information` and `auto_route`, and each device name can appear once.
+With `segmentation_offload` omitted, a kernel without offload support makes
+shoes reopen the device once at startup; set it to `false` on such kernels so
+the interface appears only once.
 
 ### Managed Linux Desktop Capture
 

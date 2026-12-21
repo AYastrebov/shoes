@@ -12,6 +12,10 @@ address: string                # Device IP address (e.g., "10.0.0.1")
 netmask: string?               # Netmask (e.g., "255.255.255.0")
 destination: string?           # Gateway/destination (Linux only)
 
+# Linux: Open a device that the host configures
+device_name: string
+external_configuration: true   # Host owns address, MTU and link state; see below
+
 # iOS/Android: Use existing file descriptor
 device_fd: int                 # FD from VpnService (Android) or NEPacketTunnelProvider (iOS)
 
@@ -27,7 +31,7 @@ rules: [RuleConfig]
 ```
 
 **平台说明：**
-- **Linux**：需要 root 或 `CAP_NET_ADMIN`。创建具有指定名称/地址的设备。
+- **Linux**：需要 root 或 `CAP_NET_ADMIN`。创建具有指定名称/地址的设备，或打开[由主机配置的设备](#host-configured-linux-device)。
 - **Android**：使用 `VpnService.Builder.establish()` 中的 `device_fd`。通过 VpnService 配置的路由。
 - **iOS**：使用 `NEPacketTunnelProvider.packetFlow` 中的 `device_fd`。
 
@@ -77,6 +81,25 @@ shoes 在 iOS 和 macOS 上创建的设备始终使用四字节数据包信息�
             type: vless
             user_id: "uuid"
 ```
+
+<a id="host-configured-linux-device"></a>
+### 由主机配置的 Linux 设备
+
+`external_configuration: true` 让 shoes 只打开 `device_name`，不对它做任何其他操作：不分配地址，不修改 MTU，也不启用链路。适用于由路由器固件或网络管理器拥有该接口并为其安装地址和路由的环境。设备不存在时由 shoes 创建；如果主机已先创建了持久设备，shoes 则附加到该设备。
+
+```yaml
+- device_name: opkgtun0
+  external_configuration: true
+  mtu: 1500
+  sniff: true
+  rules: allow-all-direct
+```
+
+请将 `mtu` 设为主机为该接口设置的 MTU：它决定协议栈发送和接受的数据包大小。
+
+设备在[重载](/zh-cn/operations/reload/)（包括 SIGHUP）期间保持打开，因此接口索引、地址和路由都会保留。协议栈本身会重启，经过它的连接会被关闭。删除该条目会关闭设备。如果重载更改了已打开设备的 `external_configuration` 或 `segmentation_offload`，重载会被拒绝，因为这需要重新打开设备：请重启 shoes 使其生效。
+
+该选项不能与 `address`、`netmask`、`destination`、`device_fd`、`packet_information` 和 `auto_route` 同时使用，并且每个设备名称只能出现一次。省略 `segmentation_offload` 时，在不支持分段卸载的内核上，shoes 会在启动时重新打开设备一次；在这类内核上请将其设为 `false`，使接口只出现一次。
 
 ### 托管 Linux 桌面捕获
 

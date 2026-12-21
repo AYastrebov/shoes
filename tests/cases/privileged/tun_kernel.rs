@@ -440,6 +440,132 @@ async fn reload_recreates_same_named_tun_and_routes_new_connections() -> io::Res
 }
 
 #[tokio::test]
+async fn reload_keeps_a_host_configured_tun_with_its_addresses_and_routes() -> io::Result<()> {
+    timeout(TEST_TIMEOUT, async {
+        std::fs::metadata("/dev/net/tun")?;
+        for offload in [false, true] {
+            let id: u32 = rand::random();
+            let name = format!("shext{id:08x}");
+            let subnet = (id % 250 + 1) as u8;
+            let source = format!("10.204.{subnet}.1");
+            let target = format!("10.204.{subnet}.2");
+            let config = |tcp_buffer_size: usize| {
+                format!(
+                    r#"
+- device_name: {name}
+  external_configuration: true
+  segmentation_offload: {offload}
+  resource_limits:
+    tcp_buffer_size: {tcp_buffer_size}
+  rules:
+    - masks: "{target}/32"
+      action: allow
+      override_address: "127.0.0.1:0"
+      client_chain:
+        - protocol:
+            type: direct
+"#
+                )
+            };
+            let file = tempfile::NamedTempFile::new()?;
+            std::fs::write(file.path(), config(4096))?;
+            let _process = shoes_test_support::process::spawn_privileged_process(
+                std::path::Path::new(env!("CARGO_BIN_EXE_shoes")),
+                "external-tun",
+                |command| {
+                    command.args(["-t", "2"]).arg(file.path());
+                },
+            )?;
+            let link = || -> io::Result<serde_json::Value> {
+                Ok(serde_json::from_str(&run_ip(&[
+                    "-j", "address", "show", "dev", &name,
+                ])?)?)
+            };
+            let created = timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(link) = link() {
+                        return link;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TUN interface did not appear"))?;
+            // Addressing and link state are the host's: the device is only opened.
+            assert_eq!(created[0]["addr_info"], serde_json::json!([]), "{created}");
+            assert!(
+                !created[0]["flags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|flag| flag == "UP"),
+                "{created}"
+            );
+
+            run_ip(&["address", "add", &format!("{source}/32"), "dev", &name])?;
+            run_ip(&["link", "set", "dev", &name, "up"])?;
+            let _route = add_route_via_device(&format!("{target}/32"), &name)?;
+            let connect = |port: u16| {
+                let source = source.clone();
+                let target = target.clone();
+                async move {
+                    let socket = TcpSocket::new_v4()?;
+                    socket.bind(SocketAddr::new(source.parse().unwrap(), 0))?;
+                    socket
+                        .connect(SocketAddr::new(target.parse().unwrap(), port))
+                        .await
+                }
+            };
+
+            let listener = TcpListener::bind("0.0.0.0:0").await?;
+            let mut client = connect(listener.local_addr()?.port()).await?;
+            client.write_all(b"before").await?;
+            let (mut upstream, _) = listener.accept().await?;
+            let mut data = [0; 6];
+            upstream.read_exact(&mut data).await?;
+            assert_eq!(&data, b"before");
+
+            std::fs::write(file.path(), config(8192))?;
+            // The stack restarts with the new settings, which ends its connections.
+            match timeout(Duration::from_secs(10), upstream.read(&mut data)).await? {
+                Ok(0) => {}
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                result => panic!("upstream not closed by the reload: {result:?}"),
+            }
+            drop(client);
+
+            let reloaded = link()?;
+            assert_eq!(reloaded[0]["ifindex"], created[0]["ifindex"]);
+            assert!(
+                reloaded[0]["addr_info"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|address| address["local"] == source.as_str()),
+                "{reloaded}"
+            );
+            let lookup = run_ip(&["-j", "-4", "route", "get", &target, "from", &source])?;
+            let routes: serde_json::Value = serde_json::from_str(&lookup)?;
+            assert_eq!(routes[0]["dev"], name.as_str(), "route lost: {lookup}");
+
+            // Nothing is reinstalled here: the reload left the host's setup in place.
+            let echo = start_tcp_stream_echo_server("0.0.0.0", 0).await?;
+            bulk_echo(connect(echo.local_addr().port()).await?, 65537, 9).await?;
+            let peer = start_udp_echo_server_with_suffix("0.0.0.0", 0, b"").await?;
+            let socket = UdpSocket::bind(SocketAddr::new(source.parse().unwrap(), 0)).await?;
+            udp_exchange(
+                &socket,
+                SocketAddr::new(target.parse().unwrap(), peer.local_addr().port()),
+                b"after reload",
+            )
+            .await?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn link_down_drops_replies_and_recovers_without_restarting() -> io::Result<()> {
     timeout(TEST_TIMEOUT, async {
         for ipv6 in [false, true] {

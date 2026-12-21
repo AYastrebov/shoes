@@ -1984,3 +1984,133 @@ async fn preparation_preserves_ipv6_scope_ids_and_port_ranges() {
         ]
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires CAP_NET_ADMIN and /dev/net/tun"]
+async fn host_configured_tun_stays_open_until_a_reload_removes_it() {
+    use serde_json::json;
+
+    let name = format!("shx{:08x}", rand::random::<u32>());
+    let index = || {
+        let name = std::ffi::CString::new(name.as_str()).unwrap();
+        unsafe { libc::if_nametoindex(name.as_ptr()) }
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    let paths = [path.to_str().unwrap().to_owned()];
+    let write = |configs: serde_json::Value| std::fs::write(&path, configs.to_string()).unwrap();
+    let external = json!({
+        "device_name": name, "external_configuration": true, "segmentation_offload": false,
+    });
+    write(json!([external]));
+    let mut previous = prepare(&paths, None).await.unwrap();
+    let mut running = RunningServers::default();
+    running.start(&mut previous).await.unwrap();
+    let created = index();
+    assert_ne!(created, 0);
+
+    let topology = crate::desktop::NetworkSession::default().topology();
+    let candidate = async |previous: &PreparedServers| {
+        prepare_tracking(
+            &paths,
+            config::load_config_files(&paths).await?,
+            Some(&previous.dns),
+            Some(previous),
+            &mut |_, _, _| {},
+            &mut None,
+            &topology,
+        )
+        .await
+    };
+
+    // Reopening the device would need the running configuration to give it up first.
+    let mut offload = external.clone();
+    offload["segmentation_offload"] = true.into();
+    let owned = json!({"device_name": name, "address": "10.233.9.1"});
+    for rejected in [offload, owned] {
+        write(json!([rejected]));
+        let error = candidate(&previous)
+            .await
+            .err()
+            .expect("retained TUN reopened");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("requires a restart"), "{error}");
+    }
+
+    let mut resized = external.clone();
+    resized["mtu"] = 1400.into();
+    write(json!([resized]));
+    let mut next = candidate(&previous).await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &next.tun_devices[&name].device,
+        &previous.tun_devices[&name].device
+    ));
+    running.stop_for_reload(&previous, &next).await;
+    // No stack is reading here: only the registry keeps the interface alive.
+    assert_eq!(index(), created);
+    running.start(&mut next).await.unwrap();
+    drop(previous);
+    assert_eq!(index(), created);
+
+    write(json!([]));
+    let mut removed = candidate(&next).await.unwrap();
+    assert!(removed.tun_devices.is_empty());
+    running.stop_for_reload(&next, &removed).await;
+    running.start(&mut removed).await.unwrap();
+    assert_eq!(index(), created);
+    drop(next);
+    assert_eq!(index(), 0);
+    running.shutdown(&[&removed]).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires CAP_NET_ADMIN and /dev/net/tun"]
+async fn rejected_candidate_closes_the_host_configured_tun_it_opened() {
+    use serde_json::json;
+
+    let name = format!("shy{:08x}", rand::random::<u32>());
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    let paths = [path.to_str().unwrap().to_owned()];
+    // The running configuration creates and addresses the device itself.
+    std::fs::write(
+        &path,
+        json!([{"device_name": name, "address": "10.233.9.1"}]).to_string(),
+    )
+    .unwrap();
+    let mut previous = prepare(&paths, None).await.unwrap();
+    let mut running = RunningServers::default();
+    running.start(&mut previous).await.unwrap();
+
+    std::fs::write(
+        &path,
+        json!([{"device_name": name, "external_configuration": true}]).to_string(),
+    )
+    .unwrap();
+    let mut candidate = prepare_tracking(
+        &paths,
+        config::load_config_files(&paths).await.unwrap(),
+        Some(&previous.dns),
+        Some(&previous),
+        &mut |_, _, _| {},
+        &mut None,
+        &crate::desktop::NetworkSession::default().topology(),
+    )
+    .await
+    .unwrap();
+    candidate.tcp =
+        TcpListeners::prepare(&candidate.validated.configs, &previous.tcp, &[]).unwrap();
+    running.stop_for_reload(&previous, &candidate).await;
+    running.start(&mut candidate).await.unwrap();
+    assert!(candidate.tun_devices.contains_key(&name));
+
+    // Rollback recreates the device, which fails while the candidate still holds the name.
+    running
+        .discard_candidate(&mut previous, &mut candidate)
+        .await
+        .unwrap();
+    running.start(&mut previous).await.unwrap();
+    running.shutdown(&[&previous]).await.unwrap();
+}

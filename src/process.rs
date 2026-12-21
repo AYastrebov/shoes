@@ -142,6 +142,50 @@ struct PreparedServers {
     wireguard: crate::wireguard::Prepared,
     #[cfg(unix)]
     tun_fds: std::collections::HashMap<std::os::fd::RawFd, std::sync::Arc<std::os::fd::OwnedFd>>,
+    /// Host-configured devices by name; closing one would discard the host's addresses and routes.
+    #[cfg(target_os = "linux")]
+    tun_devices: std::collections::HashMap<String, ExternalTun>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+struct ExternalTun {
+    device: std::sync::Arc<crate::tun::RetainedDevice>,
+    /// Offload is fixed when the device is opened, so the request identifies the device.
+    requested_offload: Option<bool>,
+}
+
+/// Carries host-configured TUN devices from the running servers into a reload candidate.
+#[cfg(target_os = "linux")]
+fn inherit_tun_devices(
+    configs: &[ResolvedConfig],
+    previous: Option<&PreparedServers>,
+) -> io::Result<std::collections::HashMap<String, ExternalTun>> {
+    let mut devices = std::collections::HashMap::new();
+    for config in configs {
+        let ResolvedConfig::TunServer(tun) = config else {
+            continue;
+        };
+        // A descriptor-backed TUN uses the name as a label only.
+        let Some(name) = tun.device_name.as_ref().filter(|_| tun.device_fd.is_none()) else {
+            continue;
+        };
+        let Some(open) = previous.and_then(|previous| previous.tun_devices.get(name)) else {
+            continue;
+        };
+        // The open device cannot be reopened with other flags or handed to another owner while
+        // the running configuration, which a failed reload falls back to, still holds it.
+        if !tun.external_configuration || open.requested_offload != tun.segmentation_offload {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "TUN device '{name}' stays open across reloads; changing external_configuration or segmentation_offload requires a restart"
+                ),
+            ));
+        }
+        devices.insert(name.clone(), open.clone());
+    }
+    Ok(devices)
 }
 
 #[cfg(test)]
@@ -194,6 +238,8 @@ async fn prepare_tracking(
     )
     .await?;
     network.validate(&validated.configs)?;
+    #[cfg(target_os = "linux")]
+    let tun_devices = inherit_tun_devices(&validated.configs, previous_servers)?;
     for config in &mut validated.configs {
         if let ResolvedConfig::TunServer(tun) = config
             && tun.auto_route
@@ -356,6 +402,8 @@ async fn prepare_tracking(
         wireguard,
         #[cfg(unix)]
         tun_fds,
+        #[cfg(target_os = "linux")]
+        tun_devices,
     })
 }
 
@@ -557,6 +605,35 @@ impl RunningServers {
                         .await?;
                     continue;
                 }
+                #[cfg(target_os = "linux")]
+                if let Some(name) = config
+                    .device_name
+                    .as_ref()
+                    .filter(|_| config.external_configuration)
+                {
+                    let open = match prepared.tun_devices.entry(name.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                        std::collections::hash_map::Entry::Vacant(entry) => entry
+                            .insert(ExternalTun {
+                                device: std::sync::Arc::new(crate::tun::RetainedDevice::attach(
+                                    name,
+                                    config.segmentation_offload,
+                                )?),
+                                requested_offload: config.segmentation_offload,
+                            })
+                            .clone(),
+                    };
+                    // The registry keeps the device open; each stack reads a duplicate.
+                    let task = crate::tun::start_tun_server_retained(
+                        config.clone(),
+                        resolver,
+                        open.device,
+                        None,
+                    )
+                    .await?;
+                    self.tun.push(task);
+                    continue;
+                }
                 if let Some(fd) = config.device_fd {
                     use std::os::fd::FromRawFd;
                     if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -652,6 +729,9 @@ impl RunningServers {
         for (fd, descriptor) in candidate.tun_fds.drain() {
             previous.tun_fds.entry(fd).or_insert(descriptor);
         }
+        // A device only the candidate opened closes here, before the restored servers reuse its name.
+        #[cfg(target_os = "linux")]
+        candidate.tun_devices.clear();
         self.quic_retirements.wait().await?;
         // Pools may be shared with the live registry: rejection is not terminal shutdown.
         if let Err(error) = candidate.dns.checkpoint().await {
