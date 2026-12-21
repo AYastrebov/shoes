@@ -32,7 +32,7 @@ pub(super) enum Body {
     SignatureSchemes(&'static [u16]),
     /// Supported versions, after any GREASE value.
     Versions(&'static [u16]),
-    /// rustls's shares, after a GREASE share in the first hello.
+    /// rustls's shares, after any GREASE share.
     KeyShares,
     GreaseEch(GreaseEch),
     /// ALPS (`application_settings`) for `h2`, left out unless ALPN offers it. A
@@ -170,14 +170,21 @@ impl Profile {
                     body
                 }
                 Body::KeyShares => {
+                    let own = own.extension(*typ)?.get(2..)?;
                     let mut shares = Vec::new();
-                    // BoringSSL sends the GREASE share only in the first hello.
-                    if let (Some(grease), None) = (grease, &previous) {
+                    if let Some(grease) = grease {
                         shares.extend(grease.group.to_be_bytes());
                         shares.extend([0, 1, 0]);
                     }
-                    shares.extend(own.extension(*typ)?.get(2..)?);
-                    with_u16_len(&shares)
+                    shares.extend(own);
+                    // BoringSSL drops the GREASE share when the server asks for another
+                    // group. A retry for only a cookie repeats every share.
+                    match &previous {
+                        Some(previous) if previous.extension(*typ)?.get(2..)? != shares => {
+                            with_u16_len(own)
+                        }
+                        _ => with_u16_len(&shares),
+                    }
                 }
                 Body::GreaseEch(ech) => {
                     match previous.as_ref().and_then(|hello| hello.extension(*typ)) {

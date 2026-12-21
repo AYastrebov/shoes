@@ -308,7 +308,9 @@ Beyond the hook, this needs:
   neither. A server may ask for records smaller than rustls sends, or sign with a
   delegated credential, and the connection then fails. REALITY servers do neither.
 - **HelloRetryRequest.** The second hello repeats the first one's GREASE values
-  and extension order, and changes only the key share and cookie.
+  and extension order, and changes only the key share and cookie. Chrome drops its
+  GREASE share when the server asks for another group, and repeats every share when
+  the retry carries only a cookie (Chromium 159.0.8154.107).
 - **Resumption.** Binders cover the hello, so shaping must run before they are
   computed. That does not exist, so shaped connections do not resume.
 - **`key_exchange_groups`.** Same rule as `cipher_suites`: an explicit list

@@ -298,6 +298,44 @@ fn browsers_complete_handshakes_over_loopback() {
     }
 }
 
+/// Marks a ServerHello as a HelloRetryRequest.
+const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+#[test]
+fn a_cookie_only_retry_changes_nothing_else() {
+    let cookie = [0, 3, 1, 2, 3];
+    for (browser, ..) in BROWSERS {
+        let config = Arc::new(client_config(browser, BOTH, false));
+        let mut client =
+            rustls::ClientConnection::new(config, "a.example".try_into().unwrap()).unwrap();
+        let mut wire = Vec::new();
+        client.write_tls(&mut wire).unwrap();
+        let first = message(&wire).to_vec();
+
+        // Supported versions, then the cookie.
+        let extensions = [&[0, 43, 0, 2, 3, 4, 0, 44, 0, 5], &cookie[..]].concat();
+        let retry = server_hello(&RETRY_RANDOM, &first[38..71], 0x1301, &extensions);
+        client.read_tls(&mut &retry[..]).unwrap();
+        client.process_new_packets().unwrap();
+        wire.clear();
+        client.write_tls(&mut wire).unwrap();
+
+        // Both browsers send a compatibility ChangeCipherSpec first.
+        assert_eq!(wire[..6], [20, 3, 3, 0, 1, 1]);
+        let second = Hello::parse(&wire[11..]).unwrap();
+        let first = Hello::parse(&first).unwrap();
+        assert_eq!(second.prefix[4..], first.prefix[4..]);
+        assert_eq!(second.cipher_suites, first.cipher_suites);
+        assert_eq!(second.extension(44), Some(&cookie[..]));
+        let mut extensions = second.extensions.clone();
+        extensions.retain(|(typ, _)| *typ != 44);
+        assert_eq!(extensions, first.extensions, "{browser:?}");
+    }
+}
+
 /// The first ClientHello the factory's handler sends for `protocol`.
 async fn handler_hello(protocol: serde_json::Value) -> Vec<u8> {
     let protocol: ResolvedClientProxyConfig =
@@ -322,6 +360,18 @@ async fn handler_hello(protocol: serde_json::Value) -> Vec<u8> {
     server.read_exact(&mut wire).await.unwrap();
     task.abort();
     wire
+}
+
+/// A ServerHello in one record.
+fn server_hello(random: &[u8], session_id: &[u8], suite: u16, extensions: &[u8]) -> Vec<u8> {
+    let mut hello = vec![2, 0, 0, 0, 3, 3];
+    hello.extend(random);
+    hello.extend(session_id);
+    hello.extend(suite.to_be_bytes());
+    hello.extend([0, 0, extensions.len() as u8]);
+    hello.extend(extensions);
+    hello[3] = hello.len() as u8 - 4;
+    [&[22, 3, 3, 0, hello.len() as u8], &hello[..]].concat()
 }
 
 #[tokio::test]

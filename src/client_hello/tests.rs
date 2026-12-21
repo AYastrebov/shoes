@@ -345,6 +345,20 @@ fn a_second_hello_changes_only_the_key_shares_and_cookie() {
     }
 }
 
+#[test]
+fn a_retry_for_only_a_cookie_keeps_the_key_shares() {
+    let cookie = [0, 3, 1, 2, 3];
+    for (profile, capture) in [(&chrome::PROFILE, CHROME), (&firefox::PROFILE, FIREFOX)] {
+        let first = profile.shape(capture, None).unwrap();
+        let own = with_extension(capture, 44, &cookie);
+        let second = profile.shape(&own, Some(&first)).unwrap();
+        let mut second = Hello::parse(&second).unwrap();
+        assert_eq!(second.extension(44), Some(&cookie[..]));
+        second.extensions.retain(|(typ, _)| *typ != 44);
+        assert_eq!(second.extensions, Hello::parse(&first).unwrap().extensions);
+    }
+}
+
 /// A server's EncryptedExtensions message.
 pub(super) fn encrypted_extensions(extensions: &[(u16, &[u8])]) -> Vec<u8> {
     let mut list = Vec::new();
