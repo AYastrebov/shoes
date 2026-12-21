@@ -68,6 +68,10 @@ name = "retention_allocation"
 path = "tests/retention_allocation.rs"
 
 [[test]]
+name = "cert_decompression_allocation"
+path = "tests/cert_decompression_allocation.rs"
+
+[[test]]
 name = "matcher_invariants"
 path = "tests/matcher_invariants.rs"
 

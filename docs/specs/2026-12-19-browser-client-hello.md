@@ -266,6 +266,17 @@ Implement rustls's `CertDecompressor` in shoes, using `flate2` and `ruzstd`
 (already dependencies) and adding only `brotli-decompressor`. rustls's own
 `brotli` feature would also pull in the compressor.
 
+The certificate arrives before the server is authenticated, so memory is bounded:
+512 KB for brotli, about 3 MB for zstd, 75 KB for zlib. The declared window cannot
+be the limit. OpenSSL, GnuTLS, BoringSSL users such as Envoy, picotls and rustls all
+compress with brotli's default 4 MB window, and zstd declares 2 to 128 MB when it
+streams. The output is at most 64 KB, so a decoder never needs that much:
+
+- brotli gets an allocator with a budget. A certificate chain took under 20 KB, and
+  the worst 64 KB input found took 420 KB.
+- zstd's declared window is reduced to 128 KB. What remains is one block of literals
+  and sequences, whose sizes `ruzstd` does not check.
+
 ## Behaviour changes in milestone 1
 
 For the changelog and `protocols/reality.md` in both languages:
