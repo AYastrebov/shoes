@@ -48,7 +48,16 @@ fn hosts_validate_normalize_and_round_trip() {
         "example: 0.0.0.0",
         "example: '::'",
         "example: '::ffff:0.0.0.0'",
-        "'*.example': 192.0.2.1",
+        "'*': 192.0.2.1",
+        "'*.': 192.0.2.1",
+        "'example*': 192.0.2.1",
+        "'example.*': 192.0.2.1",
+        "'*.*.example': 192.0.2.1",
+        "'**.example': 192.0.2.1",
+        "'.*.example': 192.0.2.1",
+        "'*..example': 192.0.2.1",
+        "'-*.example': 192.0.2.1",
+        "'*.example': 192.0.2.1\n'*.EXAMPLE.': 192.0.2.2",
         "'': 192.0.2.1",
         "'127.0.0.1': 192.0.2.1",
         "bad_name: 192.0.2.1",
@@ -65,6 +74,71 @@ fn hosts_validate_normalize_and_round_trip() {
             "accepted {yaml}"
         );
     }
+}
+
+#[test]
+fn hosts_wildcards_match_by_precedence() {
+    let table = hosts(concat!(
+        "'*.Example.COM.': 192.0.2.1\n",
+        "'*.deep.example.com': 192.0.2.2\n",
+        "exact.deep.example.com: 192.0.2.3\n",
+        "'node*.example.com': 192.0.2.4\n",
+        "'*-eu.example.net': 192.0.2.5\n",
+        "'a.*.example.net': 192.0.2.6\n",
+        "'*.lan': 192.0.2.7",
+    ));
+    for (name, expected) in [
+        ("a.example.com", Some(1)),
+        ("A.B.EXAMPLE.com.", Some(1)),
+        ("_srv.example.com", Some(1)),
+        ("example.com", None),
+        ("badexample.com", None),
+        ("example.com.invalid", None),
+        (".example.com", None),
+        // The longest wildcard wins, and an exact name wins over every wildcard.
+        ("a.deep.example.com", Some(2)),
+        ("deep.example.com", Some(1)),
+        ("Exact.Deep.example.com.", Some(3)),
+        // A `*` inside a name stays within its label.
+        ("node.example.com", Some(4)),
+        ("NODE10.example.com", Some(4)),
+        ("x.node10.example.com", Some(1)),
+        ("de-eu.example.net", Some(5)),
+        ("x.de-eu.example.net", None),
+        ("a.b.example.net", Some(6)),
+        ("a.b.c.example.net", None),
+        ("nas.lan", Some(7)),
+        ("lan", None),
+    ] {
+        let expected = expected.map(|last| IpAddr::from([192, 0, 2, last]));
+        let actual = table.lookup(name).map(|addresses| addresses[0]);
+        assert_eq!(actual, expected, "{name}");
+    }
+    let table = serde_yaml::from_str::<StaticHosts>(&serde_yaml::to_string(&table).unwrap());
+    assert!(table.unwrap().lookup("a.example.com").is_some());
+}
+
+#[tokio::test]
+async fn hosts_wildcards_answer_queries_and_connections_without_fallback() {
+    let inner = Arc::new(Fallback::default());
+    let resolver = HostsResolver::wrap(
+        Arc::new(hosts("'*.example.test': 192.0.2.8")),
+        inner.clone(),
+    );
+    let location = NetLocation::from_str("A.Example.TEST:443", None).unwrap();
+    assert_eq!(
+        resolver.resolve_location(&location).await.unwrap(),
+        ["192.0.2.8:443".parse().unwrap()]
+    );
+    let query = request("a.example.test.", RecordType::A).to_vec().unwrap();
+    let answer = Message::from_vec(&resolver.exchange(query).await.unwrap()).unwrap();
+    assert_eq!(answer.answers[0].name.to_ascii(), "a.example.test.");
+    assert_eq!(
+        answer.answers[0].data,
+        RData::A(rdata::A::new(192, 0, 2, 8))
+    );
+    assert_eq!(inner.lookups.load(Ordering::SeqCst), 0);
+    assert_eq!(inner.exchanges.load(Ordering::SeqCst), 0);
 }
 
 #[derive(Debug, Default)]

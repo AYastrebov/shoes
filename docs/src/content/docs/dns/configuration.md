@@ -120,14 +120,28 @@ process or a particular outbound proxy.
   dns: {servers: alibaba-dns}
 ```
 
-Each value accepts one IP or a nonempty IP list. Names are exact matches,
-case-insensitive, with an optional trailing dot. Use ASCII names or punycode;
-wildcards, aliases to other hostnames, empty lists, duplicate normalized names,
+Each value accepts one IP or a nonempty IP list. Names are matched
+case-insensitively, with an optional trailing dot. Use ASCII names or punycode;
+aliases to other hostnames, empty lists, duplicate normalized names,
 and unspecified addresses (`0.0.0.0`, `::`) are rejected. Duplicate IPs are removed
 without changing their order. Addresses inside active or retained Fake DNS ranges
 or protected TUN endpoints are also rejected.
 TUN endpoints are protected when `dns_hijack` or `auto_route` is enabled, even
 without Fake DNS; `check` and `--dry-run` reject these collisions too.
+
+A name may contain one `*` in any label but the last; quote such keys in YAML:
+
+| Key | Matches | Does not match |
+| --- | --- | --- |
+| `'*.example.com'` | `a.example.com`, `a.b.example.com` | `example.com` |
+| `'node*.example.com'` | `node.example.com`, `node10.example.com` | `a.node10.example.com` |
+
+A leading `*.` stands for one or more labels; add `example.com` as its own entry
+to cover the bare name. Any other `*` stands for characters within its label,
+possibly none. An exact name wins over every wildcard. Among matching wildcards
+the longest key wins, and equally long keys resolve to the one that sorts first.
+These rules also apply across composed groups: an inherited exact name wins over
+a local wildcard.
 
 The map applies to upstream proxy endpoints, locally resolved destinations and
 routing lookups, and intercepted DNS queries using this resolver. Destinations

@@ -78,12 +78,24 @@ NXDOMAIN、NODATA、SERVFAIL、HTTP 状态错误、证书或身份验证失败�
   dns: {servers: alibaba-dns}
 ```
 
-每个值可以是单个 IP 或非空 IP 列表。主机名精确匹配，忽略大小写及末尾的一个点。
-使用 ASCII 或 punycode 名称；不支持通配符或主机名别名。空列表、规范化后重复的名称、
+每个值可以是单个 IP 或非空 IP 列表。主机名匹配忽略大小写及末尾的一个点。
+使用 ASCII 或 punycode 名称；不支持主机名别名。空列表、规范化后重复的名称、
 未指定地址（`0.0.0.0`、`::`）以及与活动或保留的 Fake DNS 地址池、受保护 TUN
 端点重叠的地址会被拒绝。重复 IP 会被删除，其余地址保持原顺序。
 启用 `dns_hijack` 或 `auto_route` 时，即使未启用 Fake DNS，TUN 端点也受保护；
 `check` 和 `--dry-run` 同样会拒绝这些冲突。
+
+名称可以在最后一个标签以外的任一标签中包含一个 `*`；在 YAML 中需给这类键加引号：
+
+| 键 | 匹配 | 不匹配 |
+| --- | --- | --- |
+| `'*.example.com'` | `a.example.com`、`a.b.example.com` | `example.com` |
+| `'node*.example.com'` | `node.example.com`、`node10.example.com` | `a.node10.example.com` |
+
+开头的 `*.` 代表一个或多个标签；如需覆盖根名称本身，请另外添加 `example.com` 条目。
+其他位置的 `*` 代表所在标签内的任意字符，也可以为空。精确名称优先于所有通配符；
+多个通配符匹配时最长的键生效，长度相同时取排序靠前者。这些规则同样适用于组合的组：
+继承来的精确名称优先于本组的通配符。
 
 映射用于该解析器负责的上游代理端点、本地目标及路由查找，以及截获的 DNS 查询。
 以主机名发送给远程代理的目标仍由远端解析。代理主机名、TLS SNI、XHTTP Host、

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Static `hosts` accepts wildcard names: `*.example.com` matches subdomains at any depth but not `example.com`, and `node*.example.com` matches within one label. Exact names take precedence. See [static hosts](https://shoes-rs.github.io/dns/configuration/#static-hosts).
 - Added `udp_idle_timeout_secs` to TUN servers, the seconds an idle UDP flow stays open. It defaults to 120, the previous fixed value, and accepts 1 to 86,400. See [resource limits and device framing](https://shoes-rs.github.io/config/tun/#resource-limits-and-device-framing).
 - Added the `release-small` Cargo profile for routers and other targets short on flash. It roughly halves the binary (14.4 MB against 29.0 MB for static aarch64 Linux) for up to 10% more CPU in a TUN forwarding benchmark, and aborts on panic, so it should run under a supervisor. Release archives are unchanged. See [building from source](https://shoes-rs.github.io/start/installation/).
 - REALITY clients now send the ClientHello of desktop Chrome by default instead of rustls's own. It is about 500 bytes larger and may span two TCP segments. It also lists P-256 and P-384, so a REALITY target that prefers one of them over X25519 no longer works; choose another target or set `client_hello: rustls` to restore the previous hello. `client_hello: firefox` sends the hello of desktop Firefox. Clients that set `cipher_suites` keep the rustls hello and log a warning. See [REALITY client settings](https://shoes-rs.github.io/protocols/reality/#client).

@@ -39,7 +39,7 @@ impl<'de> Deserialize<'de> for StaticHosts {
 
                 let mut hosts = BTreeMap::new();
                 while let Some((name, addresses)) = map.next_entry::<String, OneOrSome<IpAddr>>()? {
-                    let key = canonical_hostname(&name).ok_or_else(|| {
+                    let key = canonical_key(&name).ok_or_else(|| {
                         M::Error::custom(format!("invalid hosts hostname: {name}"))
                     })?;
                     let mut ips = Vec::new();
@@ -67,6 +67,39 @@ impl<'de> Deserialize<'de> for StaticHosts {
     }
 }
 
+/// Validates a hostname or a wildcard name and returns its lookup form. A wildcard
+/// name has a single `*` in any label but the last.
+fn canonical_key(name: &str) -> Option<String> {
+    let Some((_, after)) = name.split_once('*') else {
+        return canonical_hostname(name);
+    };
+    if after.contains('*') || !after.trim_end_matches('.').contains('.') {
+        return None;
+    }
+    // A letter in place of the `*` leaves the rest to the hostname rules.
+    canonical_hostname(&name.replacen('*', "a", 1))?;
+    Some(name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
+}
+
+/// A leading `*.` stands for one or more whole labels. Any other `*` stands for
+/// characters within its own label, possibly none.
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    let Some((prefix, suffix)) = pattern.split_once('*') else {
+        return false;
+    };
+    let Some(matched) = name
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    if prefix.is_empty() && suffix.starts_with('.') {
+        !matched.is_empty()
+    } else {
+        !matched.contains('.')
+    }
+}
+
 impl StaticHosts {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -85,7 +118,18 @@ impl StaticHosts {
     }
 
     pub(crate) fn lookup(&self, name: &str) -> Option<&[IpAddr]> {
-        self.0.get(&canonical_hostname(name)?).map(Vec::as_slice)
+        let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+        self.0
+            .get(&name)
+            .or_else(|| {
+                // The longest wildcard wins; equal lengths go to the first in order.
+                self.0
+                    .iter()
+                    .filter(|(pattern, _)| wildcard_matches(pattern, &name))
+                    .min_by_key(|(pattern, _)| std::cmp::Reverse(pattern.len()))
+                    .map(|(_, addresses)| addresses)
+            })
+            .map(Vec::as_slice)
     }
 
     pub(super) fn decide(&self, request: &Message) -> Option<DnsDecision> {
