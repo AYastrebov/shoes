@@ -4,8 +4,8 @@ Written 2026-12-19 against upstream `master` at `9171fb82`, which pins
 `cfal/rustls` `6703a28b` (rustls 0.23.49). The prototype below ran on
 `ac9642a2` with the previous pin, `f1a23c18` (0.23.46).
 
-Status: milestone 1 and Firefox from milestone 2 implemented; Safari and
-milestone 3 not started. Decided: extend
+Status: milestone 1, Firefox from milestone 2, and milestone 3 implemented;
+Safari was dropped on 2026-12-19. Decided: extend
 the rustls fork, and make `chrome` the default for REALITY.
 
 ## Problem
@@ -286,16 +286,18 @@ Beyond the hook, this needs:
 - **ALPN.** It follows the configuration. Without `h2`, ALPS is left out, as
   Chrome does. Xray and sing-box both carry special code for this case.
 - **ALPS.** A server that accepts it expects a client EncryptedExtensions
-  message, which rustls does not send. This is the likely cause of Google's
-  `UnexpectedMessage` alert; confirm before building. Either implement the
-  message in the fork or refuse `chrome` together with `h2`.
+  message, which rustls does not send. Confirmed 2026-12-21: with `h2`, Google and
+  YouTube answer the Chrome hello with `UnexpectedMessage`, and accept it once
+  `application_settings` is removed. The fork's
+  `ClientHelloShaper::client_encrypted_extensions` now sends the message, with
+  Chrome's empty settings.
 - **Firefox's `record_size_limit` and `delegated_credential`.** rustls implements
   neither. A server may ask for records smaller than rustls sends, or sign with a
   delegated credential, and the connection then fails. REALITY servers do neither.
 - **HelloRetryRequest.** The second hello repeats the first one's GREASE values
   and extension order, and changes only the key share and cookie.
 - **Resumption.** Binders cover the hello, so shaping must run before they are
-  computed. Until that exists, shaped connections do not resume.
+  computed. That does not exist, so shaped connections do not resume.
 - **`key_exchange_groups`.** Same rule as `cipher_suites`: an explicit list
   conflicts with a browser profile.
 - **TLS 1.2 servers.** Browser profiles advertise suites rustls lacks. Document

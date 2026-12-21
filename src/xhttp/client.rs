@@ -1161,6 +1161,28 @@ mod tests {
     }
 
     #[test]
+    fn tls_carriers_take_the_configured_client_hello() {
+        let resolver: Arc<dyn crate::resolver::Resolver> =
+            Arc::new(crate::resolver::NativeResolver::new());
+        for (hello, shaped) in [("chrome", true), ("firefox", true), ("rustls", false)] {
+            let config: crate::config::ResolvedClientConfig =
+                crate::config::test_support::from_json(json!({
+                    "address": "origin.example:443",
+                    "protocol": {"type": "tls", "client_hello": hello,
+                        "protocol": {"type": "xhttp", "protocol": {"type": "socks"}}}
+                }))
+                .unwrap();
+            let (client, _) = super::super::connector::build(&config, resolver.clone())
+                .unwrap()
+                .unwrap();
+            let Security::Tls { config, .. } = &client.security else {
+                panic!("expected TLS carrier");
+            };
+            assert_eq!(config.client_hello_shaper.is_some(), shaped, "{hello}");
+        }
+    }
+
+    #[test]
     fn default_client_admission_is_uncapped() {
         let config =
             crate::config::test_support::from_json(json!({"protocol": {"type": "socks"}})).unwrap();

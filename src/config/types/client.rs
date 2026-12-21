@@ -207,6 +207,8 @@ where
         #[serde(default)]
         tls_buffer_size: Option<usize>,
         #[serde(default)]
+        client_hello: Option<crate::client_hello::ClientHello>,
+        #[serde(default)]
         key: Option<String>,
         #[serde(default)]
         cert: Option<String>,
@@ -235,6 +237,14 @@ where
                 "key_exchange_groups requires ordinary TLS, not deprecated shadowtls_password",
             ));
         }
+        if !matches!(
+            temp.client_hello,
+            None | Some(crate::client_hello::ClientHello::Rustls)
+        ) {
+            return Err(Error::custom(
+                "client_hello requires ordinary TLS, not deprecated shadowtls_password",
+            ));
+        }
         log::warn!(
             "The 'shadowtls_password' field in TLS client configuration is deprecated. \
              Please use 'type: shadowtls' with 'password' field instead. \
@@ -249,6 +259,7 @@ where
             sni_hostname: temp.sni_hostname.clone(),
             alpn_protocols: temp.alpn_protocols,
             tls_buffer_size: temp.tls_buffer_size,
+            client_hello: temp.client_hello,
             key: temp.key,
             cert: temp.cert,
             vision: false,
@@ -268,6 +279,7 @@ where
         sni_hostname: temp.sni_hostname,
         alpn_protocols: temp.alpn_protocols,
         tls_buffer_size: temp.tls_buffer_size,
+        client_hello: temp.client_hello,
         key: temp.key,
         cert: temp.cert,
         vision: temp.vision,
@@ -670,6 +682,10 @@ pub struct TlsClientRecord<P> {
     pub alpn_protocols: NoneOrSome<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_buffer_size: Option<usize>,
+    /// ClientHello to send: "chrome", "firefox" or "rustls" (the TLS library's own,
+    /// and the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_hello: Option<crate::client_hello::ClientHello>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

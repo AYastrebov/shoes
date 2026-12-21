@@ -142,6 +142,7 @@ fn client_protocol(
             sni_hostname: config.sni_hostname,
             alpn_protocols: config.alpn_protocols,
             tls_buffer_size: config.tls_buffer_size,
+            client_hello: config.client_hello,
             key: config.key,
             cert: config.cert,
             vision: config.vision,

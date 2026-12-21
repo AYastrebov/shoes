@@ -95,5 +95,48 @@ protocol:
   key: string                  # Client key for mTLS
   vision: false                # Enable Vision (requires VLESS inner protocol)
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
+  client_hello: rustls         # ClientHello to send: rustls (default), chrome or firefox
   protocol: ClientProxyConfig
 ```
+
+### ClientHello
+
+`client_hello` selects how the handshake looks to an observer. It covers what
+the wrapper carries, such as WebSocket, XHTTP and AnyTLS. It does not apply to
+QUIC or ShadowTLS clients.
+
+- `rustls` sends the TLS library's own ClientHello. It is the default.
+- `chrome` sends the ClientHello of a current desktop Chrome.
+- `firefox` sends the ClientHello of a current desktop Firefox.
+
+```yaml
+protocol:
+  type: tls
+  client_hello: chrome
+  alpn_protocols: [h2, http/1.1]
+  protocol: ClientProxyConfig
+```
+
+Only the ClientHello and the handshake messages it requires imitate a browser.
+HTTP headers and traffic do not. A server or CDN that compares them with the
+hello may treat such a client differently from either.
+
+**ALPN** is taken from `alpn_protocols`. Browsers always send it, so a client
+without it stands out, and shoes logs a warning. Use `[h2, http/1.1]` where the
+server accepts either, and `[http/1.1]` for WebSocket. XHTTP sets the single
+protocol of its HTTP version itself. Chrome offers ALPS only together with `h2`.
+
+Browsers list fixed key exchange groups, so combining `chrome` or `firefox`
+with `key_exchange_groups` is an error.
+
+A browser profile also has these limits:
+
+- Sessions are not resumed: every connection is a full handshake.
+- The hello offers some things shoes cannot do. A TLS 1.2 server that picks a
+  CBC or RSA key exchange suite fails the handshake. So does a server that asks
+  for P-521, which only `firefox` offers.
+- `firefox` also offers record size limits and delegated credentials, which are
+  not implemented. A server that asks for smaller records, or signs with a
+  delegated credential, fails the connection; use `chrome` or `rustls` for it.
+
+The profiles follow current browser versions in shoes releases.

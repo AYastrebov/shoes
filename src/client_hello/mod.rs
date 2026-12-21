@@ -15,9 +15,12 @@ use serde::{Deserialize, Serialize};
 mod chrome;
 mod decompress;
 mod firefox;
+mod key_shares;
 mod profile;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tls_tests;
 
 /// The ClientHello a client sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -45,6 +48,51 @@ impl ClientHello {
             )),
             (Some(hello), _) => Ok(hello),
         }
+    }
+
+    /// Applies the default of ordinary TLS, which keeps the library's hello. A
+    /// browser lists fixed groups, so custom ones cannot be combined with it.
+    pub fn for_tls(configured: Option<Self>, custom_groups: bool) -> io::Result<Self> {
+        match configured.unwrap_or(Self::Rustls) {
+            Self::Chrome | Self::Firefox if custom_groups => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "client_hello: browsers have fixed key exchange groups, which cannot be \
+                 combined with key_exchange_groups; remove key_exchange_groups or set \
+                 client_hello: rustls",
+            )),
+            hello => Ok(hello),
+        }
+    }
+
+    /// The groups an ordinary TLS client needs to send this hello, or `None` to keep
+    /// the library's.
+    pub fn tls_key_exchange_groups(self) -> Option<Vec<&'static dyn SupportedKxGroup>> {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let hybrid: &dyn SupportedKxGroup = match self {
+            Self::Chrome => &key_shares::SeparateX25519,
+            Self::Firefox => kx_group::X25519MLKEM768,
+            Self::Rustls => return None,
+        };
+        Some(vec![
+            hybrid,
+            kx_group::X25519,
+            kx_group::SECP256R1,
+            kx_group::SECP384R1,
+        ])
+    }
+
+    /// Makes an ordinary TLS client built with [`Self::tls_key_exchange_groups`] send
+    /// this hello.
+    pub fn apply_to_tls(self, config: &mut rustls::ClientConfig) {
+        config.kx_selector = match self {
+            // X25519MLKEM768 and X25519.
+            Self::Chrome => &key_shares::LeadingShares(2),
+            // Those two and P-256.
+            Self::Firefox => &key_shares::LeadingShares(3),
+            Self::Rustls => return,
+        };
+        config.cert_decompressors = self.cert_decompressors();
+        config.client_hello_shaper = self.shaper();
     }
 
     /// Whether the hybrid and classical key shares use independent X25519 keys.

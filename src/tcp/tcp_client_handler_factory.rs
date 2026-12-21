@@ -18,7 +18,7 @@ use crate::naiveproxy::NaiveProxyTcpClientHandler;
 use crate::port_forward_handler::PortForwardClientHandler;
 use crate::reality::RealityClientHandler;
 use crate::resolver::Resolver;
-use crate::rustls_config_util::try_create_client_config;
+use crate::rustls_config_util::{try_create_client_config, try_create_client_config_with_hello};
 use crate::shadow_tls::ShadowTlsClientHandler;
 use crate::shadowsocks::ShadowsocksTcpHandler;
 use crate::snell::snell_handler::SnellClientHandler;
@@ -217,6 +217,7 @@ pub(crate) fn create_with_hop_context(
                 sni_hostname,
                 alpn_protocols,
                 tls_buffer_size,
+                client_hello,
                 protocol,
                 key,
                 cert,
@@ -245,7 +246,7 @@ pub(crate) fn create_with_hop_context(
                 (key_bytes, cert_bytes)
             });
 
-            let client_config = Arc::new(try_create_client_config(
+            let client_config = Arc::new(try_create_client_config_with_hello(
                 verify,
                 server_fingerprints.into_vec(),
                 alpn_protocols.into_vec(),
@@ -253,6 +254,7 @@ pub(crate) fn create_with_hop_context(
                 key_and_cert_bytes,
                 false, // tls13_only
                 &key_exchange_groups,
+                ClientHello::for_tls(client_hello, !key_exchange_groups.is_default())?,
             )?);
 
             let server_name = tls_verification_name(sni_hostname, hop_location)?;

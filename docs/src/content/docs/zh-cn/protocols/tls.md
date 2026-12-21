@@ -93,5 +93,36 @@ protocol:
   key: string                  # Client key for mTLS
   vision: false                # Enable Vision (requires VLESS inner protocol)
   key_exchange_groups: [X25519MLKEM768] # Optional; see TLS key exchange
+  client_hello: rustls         # ClientHello to send: rustls (default), chrome or firefox
   protocol: ClientProxyConfig
 ```
+
+### ClientHello
+
+`client_hello` 决定观察者看到的握手特征。它适用于该包装器承载的协议，例如 WebSocket、XHTTP 和 AnyTLS，不适用于 QUIC 或 ShadowTLS 客户端。
+
+- `rustls` 发送 TLS 库自身的 ClientHello。这是默认值。
+- `chrome` 发送当前桌面版 Chrome 的 ClientHello。
+- `firefox` 发送当前桌面版 Firefox 的 ClientHello。
+
+```yaml
+protocol:
+  type: tls
+  client_hello: chrome
+  alpn_protocols: [h2, http/1.1]
+  protocol: ClientProxyConfig
+```
+
+只有 ClientHello 及其要求的握手消息模仿浏览器，HTTP 头和后续流量并不模仿。比较两者的服务器或 CDN 可能会区别对待此类客户端。
+
+**ALPN** 取自 `alpn_protocols`。浏览器总是发送 ALPN，因此不发送它的客户端很显眼，shoes 会记录警告。服务器两者都接受时使用 `[h2, http/1.1]`，WebSocket 使用 `[http/1.1]`。XHTTP 自行设置其 HTTP 版本对应的单一协议。Chrome 仅在提供 `h2` 时提供 ALPS。
+
+浏览器列出的密钥交换组是固定的，因此 `chrome` 或 `firefox` 与 `key_exchange_groups` 同时使用会报错。
+
+浏览器配置还有以下限制：
+
+- 不恢复会话：每个连接都是完整握手。
+- ClientHello 提供了一些 shoes 无法实现的内容。选择 CBC 或 RSA 密钥交换套件的 TLS 1.2 服务器会导致握手失败。要求 P-521（仅 `firefox` 提供）的服务器也一样。
+- `firefox` 还提供记录大小限制和委托凭证（delegated credentials），但均未实现。要求更小记录或使用委托凭证签名的服务器会导致连接失败；请对其使用 `chrome` 或 `rustls`。
+
+浏览器配置随 shoes 版本跟进当前的浏览器版本。

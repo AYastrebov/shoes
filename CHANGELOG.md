@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added `client_hello` to ordinary TLS clients. `type: tls`, including the WebSocket, XHTTP and AnyTLS connections it carries, can send the ClientHello of desktop Chrome or Firefox; the default stays rustls's own hello. Browser profiles take ALPN from `alpn_protocols`, cannot be combined with `key_exchange_groups`, and do not resume sessions. See [TLS client settings](https://shoes-rs.github.io/protocols/tls/#clienthello).
 - Static `hosts` accepts wildcard names: `*.example.com` matches subdomains at any depth but not `example.com`, and `node*.example.com` matches within one label. Exact names take precedence. See [static hosts](https://shoes-rs.github.io/dns/configuration/#static-hosts).
 - Added `udp_idle_timeout_secs` to TUN servers, the seconds an idle UDP flow stays open. It defaults to 120, the previous fixed value, and accepts 1 to 86,400. See [resource limits and device framing](https://shoes-rs.github.io/config/tun/#resource-limits-and-device-framing).
 - Added the `release-small` Cargo profile for routers and other targets short on flash. It roughly halves the binary (14.4 MB against 29.0 MB for static aarch64 Linux) for up to 10% more CPU in a TUN forwarding benchmark, and aborts on panic, so it should run under a supervisor. Release archives are unchanged. See [building from source](https://shoes-rs.github.io/start/installation/).

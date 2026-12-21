@@ -4,6 +4,7 @@ use std::sync::OnceLock;
 
 use rustls::pki_types::pem::PemObject;
 
+use crate::client_hello::ClientHello;
 use crate::config::TlsKeyExchangeGroups;
 
 #[cfg(test)]
@@ -18,10 +19,41 @@ pub fn try_create_client_config(
     tls13_only: bool,
     key_exchange_groups: &TlsKeyExchangeGroups,
 ) -> std::io::Result<rustls::ClientConfig> {
-    let builder = rustls::ClientConfig::builder_with_details(
-        crypto_provider_with_groups(key_exchange_groups),
-        crate::clock::time_provider(),
-    );
+    try_create_client_config_with_hello(
+        verify_webpki,
+        server_fingerprints,
+        alpn_protocols,
+        enable_sni,
+        client_key_and_cert,
+        tls13_only,
+        key_exchange_groups,
+        ClientHello::Rustls,
+    )
+}
+
+/// [`try_create_client_config`] for a client that may imitate a browser's ClientHello.
+#[allow(clippy::too_many_arguments)]
+pub fn try_create_client_config_with_hello(
+    verify_webpki: bool,
+    server_fingerprints: Vec<String>,
+    alpn_protocols: Vec<String>,
+    enable_sni: bool,
+    client_key_and_cert: Option<(Vec<u8>, Vec<u8>)>,
+    tls13_only: bool,
+    key_exchange_groups: &TlsKeyExchangeGroups,
+    client_hello: ClientHello,
+) -> std::io::Result<rustls::ClientConfig> {
+    ClientHello::for_tls(Some(client_hello), !key_exchange_groups.is_default())?;
+    let provider = match client_hello.tls_key_exchange_groups() {
+        Some(kx_groups) => {
+            let mut provider = (*get_crypto_provider()).clone();
+            provider.kx_groups = kx_groups;
+            Arc::new(provider)
+        }
+        None => crypto_provider_with_groups(key_exchange_groups),
+    };
+    let builder =
+        rustls::ClientConfig::builder_with_details(provider, crate::clock::time_provider());
     let builder = if tls13_only || key_exchange_groups.requires_hybrid() {
         builder.with_protocol_versions(&[&rustls::version::TLS13])
     } else {
@@ -86,6 +118,7 @@ pub fn try_create_client_config(
     if key_exchange_groups.requires_hybrid() {
         config.enable_early_data = false;
     }
+    client_hello.apply_to_tls(&mut config);
     Ok(config)
 }
 

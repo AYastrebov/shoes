@@ -8,11 +8,11 @@ use super::profile::Hello;
 use super::{ClientHello, chrome, decompress, firefox};
 
 /// Sent by Chromium 159.0.8154.58 (Fedora) to www.example.com.
-const CHROME: &[u8] = include_bytes!("testdata/chromium-159.0.8154.58-linux.bin");
+pub(super) const CHROME: &[u8] = include_bytes!("testdata/chromium-159.0.8154.58-linux.bin");
 /// Sent by Firefox 162.0 (Fedora) to www.mozilla.org.
-const FIREFOX: &[u8] = include_bytes!("testdata/firefox-162.0-linux.bin");
+pub(super) const FIREFOX: &[u8] = include_bytes!("testdata/firefox-162.0-linux.bin");
 /// Profile, capture, its JA4 and its server name.
-const BROWSERS: [(ClientHello, &[u8], &str, &str); 2] = [
+pub(super) const BROWSERS: [(ClientHello, &[u8], &str, &str); 2] = [
     (
         ClientHello::Chrome,
         CHROME,
@@ -27,11 +27,11 @@ const BROWSERS: [(ClientHello, &[u8], &str, &str); 2] = [
     ),
 ];
 
-fn grease(value: u16) -> bool {
+pub(super) fn grease(value: u16) -> bool {
     value & 0x0f0f == 0x0a0a && value >> 8 == value & 0xff
 }
 
-fn u16s(bytes: &[u8]) -> Vec<u16> {
+pub(super) fn u16s(bytes: &[u8]) -> Vec<u16> {
     assert_eq!(bytes.len() % 2, 0);
     bytes
         .chunks(2)
@@ -40,7 +40,7 @@ fn u16s(bytes: &[u8]) -> Vec<u16> {
 }
 
 /// `(group, share)` including GREASE.
-fn key_shares(hello: &Hello<'_>) -> Vec<(u16, Vec<u8>)> {
+pub(super) fn key_shares(hello: &Hello<'_>) -> Vec<(u16, Vec<u8>)> {
     let mut list = &hello.extension(51).unwrap()[2..];
     let mut shares = Vec::new();
     while !list.is_empty() {
@@ -62,7 +62,7 @@ fn hash12(text: &str) -> String {
 }
 
 /// JA4 for TLS over TCP with SNI (FoxIO's specification).
-fn ja4(hello: &Hello<'_>) -> String {
+pub(super) fn ja4(hello: &Hello<'_>) -> String {
     let hex = |values: &[u16]| {
         values
             .iter()
@@ -102,16 +102,16 @@ fn ja4(hello: &Hello<'_>) -> String {
 
 /// A hello with everything that varies per connection normalised.
 #[derive(Debug, PartialEq)]
-struct Shape {
-    cipher_suites: Vec<u16>,
-    compression_methods: Vec<u8>,
+pub(super) struct Shape {
+    pub(super) cipher_suites: Vec<u16>,
+    pub(super) compression_methods: Vec<u8>,
     /// Empty if the browser shuffles them.
-    order: Vec<u16>,
-    extensions: BTreeMap<u16, Vec<u8>>,
+    pub(super) order: Vec<u16>,
+    pub(super) extensions: BTreeMap<u16, Vec<u8>>,
 }
 
 impl Shape {
-    fn of(browser: ClientHello, hello: &Hello<'_>) -> Self {
+    pub(super) fn of(browser: ClientHello, hello: &Hello<'_>) -> Self {
         let chrome = browser == ClientHello::Chrome;
         let mask = |values: Vec<u16>| -> Vec<u8> {
             values
@@ -285,7 +285,7 @@ fn firefox_varies_what_the_browser_varies() {
 }
 
 /// Replaces or adds an extension in an encoded hello.
-fn with_extension(hello: &[u8], typ: u16, body: &[u8]) -> Vec<u8> {
+pub(super) fn with_extension(hello: &[u8], typ: u16, body: &[u8]) -> Vec<u8> {
     let parsed = Hello::parse(hello).unwrap();
     let mut extensions = parsed.extensions.clone();
     match extensions.iter_mut().find(|(t, _)| *t == typ) {
@@ -346,7 +346,7 @@ fn a_second_hello_changes_only_the_key_shares_and_cookie() {
 }
 
 /// A server's EncryptedExtensions message.
-fn encrypted_extensions(extensions: &[(u16, &[u8])]) -> Vec<u8> {
+pub(super) fn encrypted_extensions(extensions: &[(u16, &[u8])]) -> Vec<u8> {
     let mut list = Vec::new();
     for (typ, body) in extensions {
         list.extend(typ.to_be_bytes());

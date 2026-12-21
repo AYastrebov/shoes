@@ -1603,6 +1603,10 @@ fn validate_client_proxy_structure(config: &ClientProxyConfig) -> std::io::Resul
             tls_config
                 .key_exchange_groups
                 .validate_vision(tls_config.vision)?;
+            ClientHello::for_tls(
+                tls_config.client_hello,
+                !tls_config.key_exchange_groups.is_default(),
+            )?;
             validate_client_vision_protocol(tls_config.vision, &tls_config.protocol, "TLS")?;
             Some(tls_config.protocol.as_ref())
         }
@@ -1856,6 +1860,17 @@ fn validate_client_proxy_config(
             }
             normalize_fingerprints(&mut tls_config.server_fingerprints, "Server")?;
             validate_client_certificates(tls_config.cert.as_deref(), tls_config.key.as_deref())?;
+
+            // XHTTP sets ALPN itself.
+            if !matches!(tls_config.client_hello, None | Some(ClientHello::Rustls))
+                && tls_config.alpn_protocols.is_unspecified()
+                && !matches!(*tls_config.protocol, ClientProxyConfig::Xhttp(_))
+            {
+                log::warn!(
+                    "TLS client sets client_hello without alpn_protocols, so its hello has no \
+                     ALPN. Browsers always send it: set alpn_protocols to what the server expects."
+                );
+            }
 
             validate_client_proxy_config(&mut tls_config.protocol, named_pems, None)?;
         }

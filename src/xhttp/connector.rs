@@ -153,7 +153,7 @@ pub(crate) fn build_with_limits(
                     "XHTTP TLS ALPN must select the configured HTTP version",
                 ));
             }
-            let client = crate::rustls_config_util::try_create_client_config(
+            let client = crate::rustls_config_util::try_create_client_config_with_hello(
                 tls.verify,
                 tls.server_fingerprints.clone().into_vec(),
                 vec![alpn.into()],
@@ -164,6 +164,10 @@ pub(crate) fn build_with_limits(
                     .map(|(k, c)| (k.into_bytes(), c.into_bytes())),
                 false,
                 &tls.key_exchange_groups,
+                crate::client_hello::ClientHello::for_tls(
+                    tls.client_hello,
+                    !tls.key_exchange_groups.is_default(),
+                )?,
             )?;
             let name = crate::tcp::tcp_client_handler_factory::tls_verification_name(
                 sni.clone(),

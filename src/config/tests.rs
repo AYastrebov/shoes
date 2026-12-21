@@ -233,6 +233,69 @@ async fn path_permissions_loader_preserves_leading_zero_octal_modes() {
 }
 
 #[tokio::test]
+async fn tls_client_hello_refuses_what_a_browser_cannot_send() {
+    let load = |protocol: &str, fields: &str| {
+        let yaml = format!(
+            r#"- address: 127.0.0.1:1080
+  protocol: {{type: socks}}
+  rules:
+    - masks: 0.0.0.0/0
+      action: allow
+      client_chain:
+        address: example.com:443
+        protocol:
+          type: {protocol}
+{fields}          protocol: {{type: socks}}
+"#
+        );
+        async move { compile_configs(parse_config_yaml(&yaml).map_err(std::io::Error::other)?).await }
+    };
+    let groups = "          key_exchange_groups: [X25519]\n";
+    let chrome = "          client_hello: chrome\n";
+    let firefox = "          client_hello: firefox\n";
+    let rustls = "          client_hello: rustls\n";
+    let h2 = "          alpn_protocols: [h2, http/1.1]\n";
+    for fields in [
+        String::new(),
+        chrome.into(),
+        format!("{chrome}{h2}"),
+        firefox.into(),
+        rustls.into(),
+        groups.into(),
+        format!("{groups}{rustls}"),
+    ] {
+        load("tls", &fields)
+            .await
+            .unwrap_or_else(|e| panic!("{fields}: {e}"));
+    }
+    for browser in [chrome, firefox] {
+        let error = load("tls", &format!("{groups}{browser}"))
+            .await
+            .err()
+            .unwrap();
+        for field in ["client_hello", "key_exchange_groups"] {
+            assert!(error.to_string().contains(field), "{error}");
+        }
+        // Ordinary TLS has no cipher_suites field to combine a browser with.
+        let ciphers = "          cipher_suites: [TLS_AES_128_GCM_SHA256]\n";
+        assert!(load("tls", &format!("{ciphers}{browser}")).await.is_err());
+        let shadowtls = "          shadowtls_password: secret\n";
+        assert!(load("tls", &format!("{shadowtls}{browser}")).await.is_err());
+        let password = "          password: secret\n";
+        assert!(
+            load("shadowtls", &format!("{password}{browser}"))
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        load("tls", "          client_hello: chrome_155\n")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn reality_client_hello_is_selected_with_cipher_suites() {
     let load = |fields: &str| {
         let yaml = format!(
