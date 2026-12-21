@@ -430,7 +430,7 @@ mod tests {
                 config[2]["health_check"] = check;
                 "unknown field `health_check`"
             } else {
-                "unknown client group type: fallback"
+                "fallback requires url"
             };
             let (_shutdown, shutdown) = oneshot::channel();
             let error = start_from_config(&config.to_string(), shutdown)
@@ -456,7 +456,7 @@ mod tests {
         let (_shutdown, shutdown) = oneshot::channel();
         let error = start_from_config(config, shutdown).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-        assert!(error.to_string().contains("url-test groups"));
+        assert!(error.to_string().contains("url-test and fallback groups"));
     }
 
     #[test]

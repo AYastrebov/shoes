@@ -118,10 +118,10 @@ fn naive_choice_entries_and_shared_variable_suffixes_are_supported() {
 #[cfg(unix)]
 #[test]
 fn health_review5_dynamic_wireguard_allowed_in_unused_groups_and_all_policies() {
-    for kind in ["round-robin", "selector", "url-test"] {
+    for kind in ["round-robin", "selector", "url-test", "fallback"] {
         let mut carrier = json!({"client_group":"carrier", "type":kind,
             "client_chains":[{"chain": ["direct"]}, {"chain": [proxy("tcp-only")]}]});
-        if kind == "url-test" {
+        if matches!(kind, "url-test" | "fallback") {
             carrier["url"] = json!("http://192.0.2.1/");
         }
         validate(json!([

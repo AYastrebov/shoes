@@ -65,7 +65,7 @@ impl ValidatedConfigs {
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "url-test groups require the process runtime and are not supported by FFI",
+                "url-test and fallback groups require the process runtime and are not supported by FFI",
             ));
         }
         Ok(())

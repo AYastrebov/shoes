@@ -129,6 +129,7 @@ pub enum GroupType {
     RoundRobin,
     Selector,
     UrlTest(UrlTestConfig),
+    Fallback(FallbackConfig),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -138,6 +139,38 @@ pub struct UrlTestConfig {
     pub timeout: u64,
     pub tolerance: u16,
     pub lazy: bool,
+}
+
+/// Probed like a url-test group, but ranked by member order, so without a tolerance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FallbackConfig {
+    pub url: String,
+    pub interval: u64,
+    pub timeout: u64,
+    pub lazy: bool,
+}
+
+impl From<UrlTestConfig> for FallbackConfig {
+    fn from(config: UrlTestConfig) -> Self {
+        Self {
+            url: config.url,
+            interval: config.interval,
+            timeout: config.timeout,
+            lazy: config.lazy,
+        }
+    }
+}
+
+impl From<FallbackConfig> for UrlTestConfig {
+    fn from(config: FallbackConfig) -> Self {
+        Self {
+            url: config.url,
+            interval: config.interval,
+            timeout: config.timeout,
+            tolerance: 0,
+            lazy: config.lazy,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -206,28 +239,36 @@ impl TryFrom<RawClientGroup> for ClientConfigGroup {
         if kind != "selector" && raw.default.is_some() {
             return Err("default is only valid for selector groups".into());
         }
-        if kind != "url-test"
+        if !matches!(kind, "url-test" | "fallback")
             && (raw.url.is_some()
                 || raw.interval.is_some()
                 || raw.timeout.is_some()
-                || raw.tolerance.is_some()
                 || raw.lazy.is_some())
         {
-            return Err("url, interval, timeout, tolerance and lazy require type: url-test".into());
+            return Err(
+                "url, interval, timeout and lazy require type: url-test or type: fallback".into(),
+            );
+        }
+        if kind != "url-test" && raw.tolerance.is_some() {
+            return Err("tolerance requires type: url-test".into());
         }
         let group_type = match kind {
             "round-robin" => GroupType::RoundRobin,
             "selector" => GroupType::Selector,
-            "url-test" => {
+            "url-test" | "fallback" => {
                 let config = UrlTestConfig {
-                    url: raw.url.ok_or("url-test requires url")?,
+                    url: raw.url.ok_or_else(|| format!("{kind} requires url"))?,
                     interval: raw.interval.unwrap_or(300),
                     timeout: raw.timeout.unwrap_or(5000),
                     tolerance: raw.tolerance.unwrap_or(50),
                     lazy: raw.lazy.unwrap_or(true),
                 };
                 config.validate().map_err(|error| error.to_string())?;
-                GroupType::UrlTest(config)
+                if kind == "fallback" {
+                    GroupType::Fallback(config.into())
+                } else {
+                    GroupType::UrlTest(config)
+                }
             }
             _ => return Err(format!("unknown client group type: {kind}")),
         };
@@ -285,14 +326,10 @@ mod group_type_tests {
     }
 
     #[test]
-    fn removed_fallback_type_and_health_check_are_rejected() {
+    fn removed_fallback_syntax_and_health_check_are_rejected() {
         let base = json!({"client_group":"out", "type":"fallback", "client_proxies":["direct"]});
         let error = serde_json::from_value::<ClientConfigGroup>(base.clone()).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("unknown client group type: fallback")
-        );
+        assert!(error.to_string().contains("fallback requires url"));
         for kind in ["fallback", "round-robin", "selector", "url-test"] {
             for check in [
                 None,
@@ -357,6 +394,61 @@ mod group_type_tests {
     }
 
     #[test]
+    fn fallback_takes_url_test_settings_except_tolerance() {
+        let base = json!({"client_group":"backup", "type":"fallback", "url":"http://probe.invalid/", "client_chains":["direct"]});
+        let group: ClientConfigGroup = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(
+            group.group_type,
+            GroupType::Fallback(FallbackConfig {
+                url: "http://probe.invalid/".into(),
+                interval: 300,
+                timeout: 5000,
+                lazy: true,
+            })
+        );
+        let encoded = serde_json::to_value(&group).unwrap();
+        assert_eq!(encoded["type"], "fallback");
+        assert!(encoded.get("tolerance").is_none());
+        assert_eq!(
+            serde_json::from_value::<ClientConfigGroup>(encoded)
+                .unwrap()
+                .group_type,
+            group.group_type
+        );
+        for (field, value, expected) in [
+            ("url", json!(null), "fallback requires url"),
+            (
+                "url",
+                json!("http://127.0.0.1/"),
+                "probe destination policy",
+            ),
+            ("interval", json!(0), "interval must be"),
+            ("timeout", json!(300_001), "timeout"),
+            ("tolerance", json!(50), "tolerance requires type: url-test"),
+            ("default", json!("DIRECT"), "default is only valid"),
+            ("interrupt_exist_connections", json!(true), "unknown field"),
+        ] {
+            let mut raw = base.clone();
+            raw[field] = value;
+            let error = serde_json::from_value::<ClientConfigGroup>(raw.clone()).unwrap_err();
+            assert!(error.to_string().contains(expected), "{raw}: {error}");
+        }
+        for members in [json!([]), json!(["direct", "direct"])] {
+            let mut raw = base.clone();
+            raw["client_chains"] = members
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|member| json!({"chain": [member]}))
+                .collect();
+            let configs = serde_json::from_value(json!([raw]));
+            assert!(
+                configs.is_err() || crate::config::create_server_configs(configs.unwrap()).is_err()
+            );
+        }
+    }
+
+    #[test]
     fn legacy_group_fields_keep_alternatives_and_serialize_unambiguously() {
         for field in ["client_proxy", "client_proxies"] {
             let group: ClientConfigGroup = serde_json::from_value(json!({
@@ -396,7 +488,6 @@ mod group_type_tests {
             ("strategy", json!("url-test")),
             ("type", json!("urltest")),
             ("type", json!(null)),
-            ("type", json!("fallback")),
             ("default", json!("DIRECT")),
             ("url", json!("ftp://probe.invalid/")),
             ("url", json!("http://u:p@probe.invalid/")),

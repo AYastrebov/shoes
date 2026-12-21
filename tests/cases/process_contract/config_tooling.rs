@@ -228,7 +228,7 @@ fn removed_fallback_groups_fail_before_runtime_side_effects() {
             config[2]["health_check"] = check;
             "unknown field `health_check`"
         } else {
-            "unknown client group type: fallback"
+            "fallback requires url"
         };
         std::fs::write(&path, serde_yaml::to_string(&config).unwrap()).unwrap();
         for mode in ["check", "--dry-run", "--no-reload"] {

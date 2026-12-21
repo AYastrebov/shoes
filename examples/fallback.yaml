@@ -1,0 +1,29 @@
+# Replace the probe URL and upstream addresses with your own endpoints.
+# New connections use the first member that passes its checks, in this order.
+- client_group: with-backup
+  type: fallback
+  url: "https://probe.example.com/generate_204"
+  interval: 60
+  timeout: 5000
+  lazy: true
+  client_chains:
+    - chain:
+        - name: primary
+          address: "primary.example.com:443"
+          protocol:
+            type: vless
+            user_id: "550e8400-e29b-41d4-a716-446655440000"
+    - chain:
+        - name: backup
+          address: "backup.example.com:443"
+          protocol:
+            type: vless
+            user_id: "550e8400-e29b-41d4-a716-446655440000"
+    - chain: [direct]
+
+- address: "127.0.0.1:1080"
+  protocol: {type: socks}
+  rules:
+    - mask: "0.0.0.0/0"
+      action: allow
+      client_chain: with-backup

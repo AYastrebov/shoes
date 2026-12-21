@@ -48,6 +48,7 @@ pub fn proxy(generation: &Generation, choices: &Choices, name: &str) -> Option<V
                 GroupType::Selector => "Selector",
                 GroupType::RoundRobin => "LoadBalance",
                 GroupType::UrlTest(_) => "URLTest",
+                GroupType::Fallback(_) => "Fallback",
             };
             let mut value = json!({
                 "name": name,
@@ -277,6 +278,49 @@ mod tests {
         assert_eq!(node["health"], "healthy");
         owner.select("manual", "DIRECT").unwrap();
         assert_eq!(proxies(&generation)["proxies"]["auto"]["udpNow"], "manual");
+    }
+
+    #[test]
+    fn fallback_dto_reports_the_first_healthy_member() {
+        let configs = serde_json::from_value(json!([
+            {"client_group":"backup", "type":"fallback", "url":"http://probe.invalid/", "client_chains":[
+                {"chain": [{"name":"tcp", "address":"proxy.invalid:80", "protocol":{"type":"http"}}]},
+                {"chain": ["direct"]}
+            ]}
+        ]))
+        .unwrap();
+        let catalog = crate::config::create_server_configs(configs)
+            .unwrap()
+            .catalog
+            .unwrap();
+        let generation = Generation {
+            id: 1,
+            leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
+            catalog,
+            rules: Vec::new(),
+            probes: super::super::probes::ProbeState::new(
+                Arc::new(crate::resolver::NativeResolver::new()),
+                Vec::new(),
+            ),
+        };
+        let mut owner = SelectionOwner::new(None).unwrap();
+        owner
+            .activate(generation.catalog.selection.clone())
+            .unwrap();
+        let node = proxies(&generation)["proxies"]["backup"].clone();
+        assert_eq!(node["type"], "Fallback");
+        assert_eq!(node["all"], json!(["tcp", "DIRECT"]));
+        assert_eq!(node["now"], "tcp");
+        assert_eq!(node["udpNow"], "DIRECT");
+        assert_eq!(node["history"], json!([]));
+        let automatic = &generation.catalog.selection.automatic;
+        automatic.record("DIRECT", "http://probe.invalid/", Some(5));
+        automatic.record("tcp", "http://probe.invalid/", None);
+        assert_eq!(proxies(&generation)["proxies"]["backup"]["now"], "DIRECT");
+        automatic.record("tcp", "http://probe.invalid/", Some(500));
+        let node = proxies(&generation)["proxies"]["backup"].clone();
+        assert_eq!(node["now"], "tcp");
+        assert_eq!(node["health"], "healthy");
     }
 
     #[test]

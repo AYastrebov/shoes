@@ -523,12 +523,16 @@ fn ffi_group_support_preserves_selectors_and_controller_error_precedence() {
         "client_group": "auto", "type": "url-test",
         "url": "http://192.0.2.2/", "client_proxies": ["direct"]
     });
-    let error = validate(json!([automatic.clone()])).unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-    assert_eq!(
-        error.to_string(),
-        "url-test groups require the process runtime and are not supported by FFI"
-    );
+    let mut ordered = automatic.clone();
+    ordered["type"] = json!("fallback");
+    for group in [&automatic, &ordered] {
+        let error = validate(json!([group])).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(
+            error.to_string(),
+            "url-test and fallback groups require the process runtime and are not supported by FFI"
+        );
+    }
     let error = validate(json!([
         automatic,
         {"clash_api_address": "127.0.0.1:0", "secret": "test"}

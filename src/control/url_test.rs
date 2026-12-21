@@ -5,7 +5,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::time::Instant;
 
-use crate::config::UrlTestConfig;
+use crate::config::{FallbackConfig, UrlTestConfig};
 
 tokio::task_local! {
     pub static BACKGROUND: ();
@@ -54,6 +54,8 @@ struct State {
 #[derive(Debug)]
 pub struct AutomaticGroup {
     pub config: UrlTestConfig,
+    /// Fallback groups rank members by order instead of delay.
+    ordered: bool,
     pub members: Vec<String>,
     state: Mutex<State>,
 }
@@ -65,14 +67,33 @@ impl AutomaticGroups {
     pub fn insert(
         &mut self,
         name: String,
+        config: UrlTestConfig,
+        members: Vec<String>,
+    ) -> io::Result<()> {
+        self.insert_group(name, config, false, members)
+    }
+
+    pub fn insert_fallback(
+        &mut self,
+        name: String,
+        config: FallbackConfig,
+        members: Vec<String>,
+    ) -> io::Result<()> {
+        self.insert_group(name, config.into(), true, members)
+    }
+
+    fn insert_group(
+        &mut self,
+        name: String,
         mut config: UrlTestConfig,
+        ordered: bool,
         members: Vec<String>,
     ) -> io::Result<()> {
         config.validate()?;
         if members.is_empty() || members.iter().collect::<HashSet<_>>().len() != members.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "url-test requires nonempty, distinct members",
+                "url-test and fallback groups require nonempty, distinct members",
             ));
         }
         config.url = url::Url::parse(&config.url)
@@ -82,6 +103,7 @@ impl AutomaticGroups {
             name,
             AutomaticGroup {
                 config,
+                ordered,
                 members,
                 state: Mutex::default(),
             },
@@ -178,6 +200,9 @@ impl AutomaticGroup {
         udp: bool,
         now: Instant,
     ) -> Option<String> {
+        if self.ordered {
+            return self.first_healthy(state, eligible, udp);
+        }
         let delay = |name: &str| {
             state
                 .samples
@@ -212,6 +237,32 @@ impl AutomaticGroup {
                 .find(|name| eligible.contains(name.as_str()))
                 .cloned(),
         }
+    }
+
+    /// The first member whose latest check succeeded, however old that check is.
+    ///
+    /// Samples age while a lazy group is idle. If age counted, the round that wakes the group
+    /// would send traffic to whichever member answers first, past a preferred one that works.
+    fn first_healthy(&self, state: &State, eligible: &HashSet<&str>, udp: bool) -> Option<String> {
+        let mut members = self
+            .members
+            .iter()
+            .filter(|name| eligible.contains(name.as_str()));
+        members
+            .clone()
+            .find(|name| {
+                state
+                    .samples
+                    .get(*name)
+                    .is_some_and(|sample| sample.delay.is_some())
+            })
+            .or_else(|| {
+                state.incumbent[usize::from(udp)]
+                    .as_ref()
+                    .filter(|name| eligible.contains(name.as_str()))
+            })
+            .or_else(|| members.next())
+            .cloned()
     }
 
     pub fn health(&self, member: &str) -> &'static str {
@@ -363,6 +414,90 @@ mod tests {
         assert!(group.choose(&HashSet::new(), true).is_none());
         groups.record("a", &group.config.url, Some(150));
         assert_eq!(group.choose(&both, false).as_deref(), Some("a"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_follows_member_order_and_returns_to_the_preferred_member() {
+        let url = "http://probe.invalid/";
+        let mut groups = AutomaticGroups::default();
+        groups
+            .insert_fallback(
+                "backup".into(),
+                FallbackConfig {
+                    url: url.into(),
+                    interval: 10,
+                    timeout: 1000,
+                    lazy: true,
+                },
+                vec!["a".into(), "b".into(), "c".into()],
+            )
+            .unwrap();
+        let group = &groups.0["backup"];
+        let all = HashSet::from(["a", "b", "c"]);
+        let choose = || group.choose(&all, false).unwrap();
+        assert_eq!(choose(), "a");
+        // Without a result for "a", the first member known to work wins.
+        groups.record("c", url, Some(1));
+        assert_eq!(choose(), "c");
+        groups.record("b", url, Some(900));
+        assert_eq!(choose(), "b");
+        groups.record("a", url, Some(1000));
+        assert_eq!(choose(), "a");
+        // Failover and return ignore delay.
+        groups.record("a", url, None);
+        assert_eq!(choose(), "b");
+        assert_eq!(group.peek(&all, false).as_deref(), Some("b"));
+        groups.record("a", url, Some(1000));
+        assert_eq!(choose(), "a");
+        // A better member that cannot carry UDP does not hold UDP flows.
+        let udp = HashSet::from(["b", "c"]);
+        assert_eq!(group.choose(&udp, true).as_deref(), Some("b"));
+        assert_eq!(choose(), "a");
+        // With every member down, new flows stay where they were.
+        groups.record("a", url, None);
+        assert_eq!(choose(), "b");
+        groups.record("b", url, None);
+        groups.record("c", url, None);
+        assert_eq!(choose(), "b");
+        assert_eq!(
+            group.choose(&HashSet::from(["a", "c"]), false).as_deref(),
+            Some("a")
+        );
+        assert!(group.choose(&HashSet::new(), false).is_none());
+        groups.record("c", url, Some(1));
+        assert_eq!(choose(), "c");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_keeps_the_preferred_member_when_its_success_is_stale() {
+        let url = "http://probe.invalid/";
+        let mut groups = AutomaticGroups::default();
+        groups
+            .insert_fallback(
+                "backup".into(),
+                FallbackConfig {
+                    url: url.into(),
+                    interval: 10,
+                    timeout: 1000,
+                    lazy: true,
+                },
+                vec!["a".into(), "b".into()],
+            )
+            .unwrap();
+        let group = &groups.0["backup"];
+        let both = HashSet::from(["a", "b"]);
+        groups.record("a", url, Some(100));
+        groups.record("b", url, Some(1));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(group.health("a"), "stale");
+        // The faster member answers the wake-up round first.
+        groups.record("b", url, Some(1));
+        assert_eq!(group.choose(&both, false).as_deref(), Some("a"));
+        groups.record("a", url, None);
+        assert_eq!(group.choose(&both, false).as_deref(), Some("b"));
+        // An old failure still counts too.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(group.choose(&both, false).as_deref(), Some("b"));
     }
 
     #[test]

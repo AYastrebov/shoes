@@ -498,7 +498,7 @@ impl Node {
                         return Err(unsupported());
                     }
                     match kind {
-                        GroupType::UrlTest(_) => {
+                        GroupType::UrlTest(_) | GroupType::Fallback(_) => {
                             let view = selection.view.ok_or_else(unsupported)?;
                             let names = eligible
                                 .iter()
@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn route_names_preserve_nested_aliases_and_repeated_group_occurrences() {
-        for kind in ["round-robin", "selector", "url-test"] {
+        for kind in ["round-robin", "selector", "url-test", "fallback"] {
             let leaf = |name| {
                 json!({
                     "name":name, "address":"192.0.2.1:443",
@@ -730,7 +730,7 @@ mod tests {
                 {"client_group":"mixed","type":kind,"client_chains":[{"name":"pool-and-leaf","chain":["pooled","a"]}]},
                 {"client_group":"fixed-alias","client_chain":"a"}
             ]);
-            if kind == "url-test" {
+            if matches!(kind, "url-test" | "fallback") {
                 for group in config.as_array_mut().unwrap() {
                     if group["type"] == kind {
                         group["url"] = json!("http://192.0.2.9/");

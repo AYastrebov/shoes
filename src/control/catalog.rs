@@ -366,6 +366,13 @@ impl CatalogDraft {
                             members.clone(),
                         )?;
                     }
+                    GroupType::Fallback(config) => {
+                        automatic.insert_fallback(
+                            group.client_group.clone(),
+                            config.clone(),
+                            members.clone(),
+                        )?;
+                    }
                     GroupType::RoundRobin => {}
                 }
                 nodes.insert(

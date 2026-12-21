@@ -186,6 +186,7 @@ async fn representative_examples_pass_native_validation() {
         "chain_groups.yaml",
         "clash_api.yaml",
         "url_test.yaml",
+        "fallback.yaml",
         "rule_sources.yaml",
         "rule_conditions.yaml",
     ] {
