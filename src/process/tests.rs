@@ -2114,3 +2114,74 @@ async fn rejected_candidate_closes_the_host_configured_tun_it_opened() {
     running.start(&mut previous).await.unwrap();
     running.shutdown(&[&previous]).await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reload_applies_a_changed_fake_dns_scope_and_keeps_the_pool() {
+    use hickory_resolver::proto::op::Query;
+    use hickory_resolver::proto::rr::{Name, RecordType};
+    use serde_json::json;
+
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut buffer = [0; 512];
+        loop {
+            let (length, peer) = upstream.recv_from(&mut buffer).await.unwrap();
+            let request = Message::from_vec(&buffer[..length]).unwrap();
+            upstream
+                .send_to(&loopback_dns_reply(request), peer)
+                .await
+                .unwrap();
+        }
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    let paths = [path.to_str().unwrap().to_owned()];
+    let write = |suffix: &str| {
+        let configs = json!([
+            {"rule_source_group": "proxied", "rules": [{"domain_suffix": [suffix]}]},
+            {"dns_group": "fake", "dns_servers": format!("udp://{address}"),
+             "fake_ip": {"only_rule_source_group": "proxied"}},
+        ]);
+        std::fs::write(&path, configs.to_string()).unwrap();
+    };
+    let answer = async |servers: &PreparedServers, name: &str| {
+        let context = servers
+            .dns
+            .get_by_name("fake")
+            .unwrap()
+            .fake_dns_context()
+            .unwrap();
+        let mut request = Message::query();
+        request.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+        let reply = context
+            .exchange(request.to_vec().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        match Message::from_vec(&reply).unwrap().answers[0].data {
+            RData::A(address) => (context, std::net::IpAddr::V4(address.0)),
+            ref other => panic!("unexpected answer: {other:?}"),
+        }
+    };
+    let real = std::net::IpAddr::from([127, 0, 0, 1]);
+
+    write("first.example");
+    let live = prepare(&paths, None).await.unwrap();
+    let (context, first) = answer(&live, "first.example.").await;
+    assert!(context.contains(first));
+    assert_eq!(answer(&live, "second.example.").await.1, real);
+
+    write("second.example");
+    let next = prepare(&paths, Some(&live.dns)).await.unwrap();
+    let (context, second) = answer(&next, "second.example.").await;
+    assert!(context.contains(second));
+    assert_eq!(answer(&next, "first.example.").await.1, real);
+    // The mapping issued before the reload still restores its name.
+    assert_eq!(
+        context.restore(first).unwrap().as_deref(),
+        Some("first.example")
+    );
+    server.abort();
+}

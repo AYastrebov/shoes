@@ -27,6 +27,12 @@ pub struct FakeDnsResponder {
 impl FakeDnsResponder {
     pub fn new(options: FakeIpOptions, pool: Arc<FakeIpPool>) -> io::Result<Self> {
         options.validate()?;
+        // Unscoped synthesis would capture every name the configuration meant to leave alone.
+        if options.only_rule_source_group.is_some() && options.scope.is_none() {
+            return Err(super::options::invalid(
+                "fake DNS only_rule_source_group was not resolved during validation",
+            ));
+        }
         Ok(Self { pool, options })
     }
 
@@ -54,6 +60,14 @@ impl FakeDnsResponder {
             .bypass_domains
             .iter()
             .any(|mask| crate::client_proxy_selector::matches_domain(mask, &name))
+        {
+            return DnsDecision::Forward;
+        }
+        if self
+            .options
+            .scope
+            .as_ref()
+            .is_some_and(|scope| !scope.contains(&name))
         {
             return DnsDecision::Forward;
         }

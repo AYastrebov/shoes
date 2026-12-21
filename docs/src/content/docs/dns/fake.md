@@ -42,6 +42,7 @@ fake_ip:
   ipv6_range: null
   max_entries: 65536
   bypass_domains: []
+  only_rule_source_group: null
   missing_family: forward
   https_records: forward
   state_file: null
@@ -62,6 +63,16 @@ fake_ip:
   not a guarantee that a mapping remains valid for 60 seconds under pressure.
 - `bypass_domains` uses the normal hostname-mask suffix matching, including
   subdomains. Excluded names and IP-shaped questions are forwarded.
+- `only_rule_source_group` names a
+  [rule source group](/routing/rules/#local-rule-sources). When set, only names
+  that the group matches receive synthetic addresses; every other name is
+  forwarded and resolves to its real address. `bypass_domains` still excludes
+  names the group matches. Only the queried name is evaluated: domain conditions
+  and domain lists apply, while IP, port, source, network and protocol
+  conditions never match, so a list that mixes names and addresses can be shared
+  with routing rules. A group without domain conditions is rejected. A reload
+  applies a changed group, including refreshed
+  [remote sources](/routing/remote-sources/); mappings issued earlier stay valid.
 - `missing_family: forward` forwards queries for a disabled family;
   `nodata` returns an empty successful answer instead.
 - `https_records: forward` preserves HTTPS/SVCB answers; `suppress` returns
@@ -71,6 +82,28 @@ fake_ip:
   are retained. Multi-question queries receive FORMERR; TSIG/SIG(0), zone
   transfers, and non-query operations are refused. Synthesized answers are
   unsigned and do not claim DNSSEC authentication.
+
+On a gateway that routes only the synthetic ranges into a TUN,
+`only_rule_source_group` keeps all other traffic out of shoes: unmatched names
+resolve to real addresses, which the host forwards itself.
+
+```yaml
+- rule_source_group: proxied
+  rules:
+    - lists/proxied.srs
+    - domain_suffix: [example.com]
+
+- device_name: tun0
+  address: "10.0.0.1"
+  dns_hijack: true
+  dns:
+    servers: "tls://1.1.1.1"
+    fake_ip:
+      only_rule_source_group: proxied
+  rules:
+    - conditions: {rule_source_group: proxied}
+      client_chain: main
+```
 
 A `global_settings.default_dns` with `fake_ip` shares one pool across inheriting
 inbounds; see [global settings](/config/global-settings/#default-dns).

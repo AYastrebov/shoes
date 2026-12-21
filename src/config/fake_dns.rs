@@ -763,4 +763,104 @@ mod tests {
             }
         }
     }
+
+    /// Asks the validated group's responder whether a name gets a synthetic address.
+    fn synthesizes(options: &crate::dns::fake_ip::FakeIpOptions, name: &str) -> bool {
+        use crate::dns::fake_ip::{DnsDecision, FakeDnsResponder, FakeIpPool};
+        use hickory_resolver::proto::op::{Message, Query};
+        use hickory_resolver::proto::rr::{Name, RecordType};
+
+        let pool = std::sync::Arc::new(FakeIpPool::new(options).unwrap());
+        let responder = FakeDnsResponder::new(options.clone(), pool).unwrap();
+        let mut request = Message::query();
+        request.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+        match responder.decide(&request) {
+            DnsDecision::Answer(answer) => {
+                assert_eq!(answer.answers.len(), 1, "{name}");
+                true
+            }
+            DnsDecision::Forward => false,
+            DnsDecision::Drop => panic!("{name} dropped"),
+        }
+    }
+
+    #[test]
+    fn rule_source_group_limits_which_names_get_synthetic_addresses() {
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().unwrap();
+        let list = directory.path().join("proxied.txt");
+        std::fs::write(&list, "listed.example\n").unwrap();
+        let configs = |fake_ip: serde_json::Value| {
+            json!([
+                {"rule_source_group": "proxied", "rules": [
+                    {"domain_suffix": ["proxied.example"]},
+                    {"domain": ["exact.example"]},
+                    {"path": list, "format": "mihomo_text", "behavior": "domain"},
+                    // A mixed list is usable: only its names can match a query.
+                    {"ip_cidr": ["203.0.113.0/24"]},
+                    {"all": [{"domain_suffix": ["ported.example"]}, {"destination_port": [443]}]},
+                ]},
+                {"rule_source_group": "addresses", "rules": [{"ip_cidr": ["203.0.113.0/24"]}]},
+                {"rule_group": "policies", "rules": [{"masks": "0.0.0.0/0", "action": "allow"}]},
+                {"dns_group": "fake", "dns_servers": "udp://127.0.0.1:9", "fake_ip": fake_ip},
+            ])
+            .to_string()
+        };
+        let options = |fake_ip: serde_json::Value| {
+            validate_yaml(&configs(fake_ip)).map(|validated| {
+                validated
+                    .dns_groups
+                    .into_iter()
+                    .find(|group| group.name == "fake")
+                    .unwrap()
+                    .fake_ip
+                    .unwrap()
+            })
+        };
+
+        let scoped = options(json!({
+            "only_rule_source_group": "proxied", "bypass_domains": ["skip.proxied.example"],
+        }))
+        .unwrap();
+        for (name, expected) in [
+            ("proxied.example.", true),
+            ("Deep.Proxied.Example.", true),
+            ("exact.example.", true),
+            ("listed.example.", true),
+            ("sub.exact.example.", false),
+            ("unlisted.example.", false),
+            ("notproxied.example.", false),
+            // The port is unknown while answering, so a port condition cannot hold.
+            ("ported.example.", false),
+            ("skip.proxied.example.", false),
+        ] {
+            assert_eq!(synthesizes(&scoped, name), expected, "{name}");
+        }
+        // Without the option every name is synthesized, as before.
+        let unscoped = options(json!(true)).unwrap();
+        assert!(synthesizes(&unscoped, "unlisted.example."));
+
+        for (group, expected) in [
+            ("missing", "unknown rule source group"),
+            ("policies", "contains policies with actions"),
+            ("addresses", "no domain conditions"),
+        ] {
+            let error = options(json!({"only_rule_source_group": group}))
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+            assert!(
+                error.to_string().contains("only_rule_source_group")
+                    && error.to_string().contains(expected),
+                "{error}"
+            );
+        }
+
+        // A responder is never built from options whose scope was not compiled.
+        let mut unresolved = scoped.clone();
+        unresolved.scope = None;
+        let pool = std::sync::Arc::new(crate::dns::fake_ip::FakeIpPool::new(&unresolved).unwrap());
+        assert!(crate::dns::fake_ip::FakeDnsResponder::new(unresolved, pool).is_err());
+    }
 }

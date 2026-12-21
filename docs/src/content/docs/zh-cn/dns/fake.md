@@ -26,6 +26,7 @@ fake_ip:
   ipv6_range: null
   max_entries: 65536
   bypass_domains: []
+  only_rule_source_group: null
   missing_family: forward
   https_records: forward
   state_file: null
@@ -35,9 +36,30 @@ fake_ip:
 - TUN 接口和网关地址不能与任何活动或保留池重叠，保留的基地址+1 地址除外。无论 TUN 的 DNS 上下文如何，每个重叠池中都必须保留重叠池内的地址。
 - `max_entries` 限制保留域映射，而不是分配范围。最近最少使用的域被驱逐；顺序分配在重用之前遍历整个范围。综合答案的 TTL 为 60 秒。这并不能保证映射在压力下保持 60 秒有效。
 - `bypass_domains` 使用正常的主机名掩码后缀匹配，包括子域。排除的姓名和 IP 形状的问题将被转发。
+- `only_rule_source_group` 指定一个[规则源组](/zh-cn/routing/rules/#local-rule-sources)的名称。设置后，只有该组匹配的名称才会获得合成地址；其他名称一律转发，并解析为真实地址。`bypass_domains` 仍会排除该组匹配的名称。评估时只使用被查询的名称：域名条件和域名列表生效，而 IP、端口、源地址、网络和协议条件永远不匹配，因此同时包含域名和地址的列表可以与路由规则共用。不含域名条件的组会被拒绝。重载会应用更改后的组，包括刷新后的[远程规则源](/zh-cn/routing/remote-sources/)；此前发出的映射仍然有效。
 - `missing_family: forward` 转发残疾家庭的查询； `nodata` 返回一个空的成功答案。
 - `https_records: forward` 保留 HTTPS/SVCB 答案； `suppress` 为这两种类型返回空的成功答案。转发的地址提示和 ECH 可以绕过基于主机名的路由；压制会牺牲这些能力。
 - 其他记录类型使用真正的上游交换。保留有效的否定/错误答案。多问题查询收到FORMERR； TSIG/SIG(0)、区域传输和非查询操作被拒绝。综合答案未签名，并且不声明 DNSSEC 身份验证。
+
+在只把合成地址范围路由进 TUN 的网关上，`only_rule_source_group` 可以让其他所有流量都不经过 shoes：未匹配的名称解析为真实地址，由主机自行转发。
+
+```yaml
+- rule_source_group: proxied
+  rules:
+    - lists/proxied.srs
+    - domain_suffix: [example.com]
+
+- device_name: tun0
+  address: "10.0.0.1"
+  dns_hijack: true
+  dns:
+    servers: "tls://1.1.1.1"
+    fake_ip:
+      only_rule_source_group: proxied
+  rules:
+    - conditions: {rule_source_group: proxied}
+      client_chain: main
+```
 
 包含 `fake_ip` 的 `global_settings.default_dns` 会让所有继承它的入站共享一个池；参见[全局设置](/zh-cn/config/global-settings/#default-dns)。
 

@@ -325,9 +325,10 @@ pub(super) fn create_server_configs_with_memory(
     let mut fake_policies = HashMap::new();
     let mut state_files = HashSet::new();
     for (name, group) in &dns_groups {
-        let policy = group.fake_ip.as_ref().and_then(|config| config.options());
-        if let Some(options) = &policy {
+        let mut policy = group.fake_ip.as_ref().and_then(|config| config.options());
+        if let Some(options) = &mut policy {
             options.validate()?;
+            options.resolve_scope(&mut compiler)?;
             if let Some(path) = &options.state_file
                 && !state_files.insert(path.clone())
             {
