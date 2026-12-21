@@ -44,7 +44,7 @@ impl TlsClientHandler {
         let connection = self.create_connection().map_err(std::io::Error::other)?;
         CryptoTlsStream::handshake(
             stream,
-            TlsConnection::new(connection),
+            TlsConnection::new_client(connection, &self.client_config),
             TlsReadMode::Stream,
             &[],
         )
@@ -91,7 +91,7 @@ impl TlsClientHandler {
             )
         })?;
 
-        let connection = TlsConnection::new(client_conn);
+        let connection = TlsConnection::new_client(client_conn, &self.client_config);
         let mode = match self.handler {
             TlsInnerClientHandler::VisionVless { .. } => TlsReadMode::PreserveRecords,
             TlsInnerClientHandler::Default(_) => TlsReadMode::Stream,

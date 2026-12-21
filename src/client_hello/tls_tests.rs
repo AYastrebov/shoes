@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 use rustls::{HandshakeKind, ProtocolVersion};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::ClientHello;
 use super::profile::Hello;
@@ -336,8 +336,12 @@ fn a_cookie_only_retry_changes_nothing_else() {
     }
 }
 
-/// The first ClientHello the factory's handler sends for `protocol`.
-async fn handler_hello(protocol: serde_json::Value) -> Vec<u8> {
+/// Gives the ClientHello of the factory's handler for `protocol` to `answer`, and
+/// returns it with the error the answer leads to.
+async fn handler_result(
+    protocol: serde_json::Value,
+    answer: impl FnOnce(&Hello<'_>) -> Vec<u8>,
+) -> (Vec<u8>, String) {
     let protocol: ResolvedClientProxyConfig =
         crate::config::test_support::from_json(protocol).unwrap();
     let location = NetLocation::from_str("a.example:443", None).unwrap();
@@ -348,18 +352,33 @@ async fn handler_hello(protocol: serde_json::Value) -> Vec<u8> {
     )
     .unwrap();
     let (client, mut server) = tokio::io::duplex(64 * 1024);
-    let task = tokio::spawn(async move {
-        let target = NetLocation::from_str("b.example:80", None).unwrap();
-        let _ = handler
+    let target = NetLocation::from_str("b.example:80", None).unwrap();
+    let serve = async {
+        let mut header = [0; 5];
+        server.read_exact(&mut header).await.unwrap();
+        let mut hello = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+        server.read_exact(&mut hello).await.unwrap();
+        let answer = answer(&Hello::parse(&hello).unwrap());
+        server.write_all(&answer).await.unwrap();
+        server.shutdown().await.unwrap();
+        // Take the alert, if any.
+        let _ = server.read_to_end(&mut Vec::new()).await;
+        hello
+    };
+    let connect = async {
+        handler
             .setup_client_tcp_stream(Box::new(client), target.into())
-            .await;
-    });
-    let mut header = [0; 5];
-    server.read_exact(&mut header).await.unwrap();
-    let mut wire = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
-    server.read_exact(&mut wire).await.unwrap();
-    task.abort();
-    wire
+            .await
+            .err()
+            .unwrap()
+            .to_string()
+    };
+    tokio::join!(serve, connect)
+}
+
+/// The first ClientHello the factory's handler sends for `protocol`.
+async fn handler_hello(protocol: serde_json::Value) -> Vec<u8> {
+    handler_result(protocol, |_| Vec::new()).await.0
 }
 
 /// A ServerHello in one record.
@@ -372,6 +391,32 @@ fn server_hello(random: &[u8], session_id: &[u8], suite: u16, extensions: &[u8])
     hello.extend(extensions);
     hello[3] = hello.len() as u8 - 4;
     [&[22, 3, 3, 0, hello.len() as u8], &hello[..]].concat()
+}
+
+#[tokio::test]
+async fn choosing_what_only_the_browser_supports_is_explained() {
+    let tls = |browser| client_protocol("tls", Some(browser), false);
+    // TLS_RSA_WITH_AES_128_CBC_SHA over TLS 1.2, and a retry for P-521.
+    let old_suite = |_: &Hello<'_>| server_hello(&[7; 32], &[0], 0x002f, &[]);
+    let p521 = |hello: &Hello<'_>| {
+        let extensions = [0, 43, 0, 2, 3, 4, 0, 51, 0, 2, 0, 25];
+        server_hello(&RETRY_RANDOM, &hello.prefix[38..], 0x1301, &extensions)
+    };
+    for error in [
+        handler_result(tls(ClientHello::Chrome), old_suite).await.1,
+        handler_result(tls(ClientHello::Firefox), old_suite).await.1,
+        handler_result(tls(ClientHello::Firefox), p521).await.1,
+    ] {
+        assert!(error.contains("client_hello: rustls"), "{error}");
+    }
+    // Nothing offered these.
+    for error in [
+        handler_result(tls(ClientHello::Rustls), old_suite).await.1,
+        handler_result(tls(ClientHello::Rustls), p521).await.1,
+    ] {
+        assert!(error.contains("Unoffered"), "{error}");
+        assert!(!error.contains("client_hello"), "{error}");
+    }
 }
 
 #[tokio::test]

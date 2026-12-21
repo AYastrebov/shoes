@@ -10,6 +10,7 @@ pub struct TlsConnection {
     inner: Option<rustls::Connection>,
     server: bool,
     reality: bool,
+    browser_hello: bool,
     prefix: Bytes,
     failed: Option<io::ErrorKind>,
 }
@@ -21,6 +22,7 @@ impl TlsConnection {
             server: matches!(connection, rustls::Connection::Server(_)),
             inner: Some(connection),
             reality: false,
+            browser_hello: false,
             prefix: Bytes::new(),
             failed: None,
         }
@@ -29,6 +31,16 @@ impl TlsConnection {
     pub(crate) fn new_reality(connection: impl Into<rustls::Connection>) -> Self {
         let mut connection = Self::new(connection);
         connection.reality = true;
+        connection
+    }
+
+    /// An ordinary TLS client made from `config`, which may send a browser's hello.
+    pub(crate) fn new_client(
+        connection: rustls::ClientConnection,
+        config: &rustls::ClientConfig,
+    ) -> Self {
+        let mut connection = Self::new(connection);
+        connection.browser_hello = config.client_hello_shaper.is_some();
         connection
     }
 
@@ -101,9 +113,14 @@ impl TlsConnection {
             Err(error) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "rustls {} error processing new packets: {:?}",
+                    "rustls {} error processing new packets: {:?}{}",
                     if self.server { "server" } else { "client" },
-                    error
+                    error,
+                    if self.browser_hello {
+                        browser_hint(&error)
+                    } else {
+                        ""
+                    }
                 ),
             )),
         }
@@ -189,6 +206,22 @@ impl TlsConnection {
             .ok_or(io::ErrorKind::NotConnected)?
             .refresh_traffic_keys()
             .map_err(tls_error)
+    }
+}
+
+/// rustls blames the server for choosing something that only the browser's hello offered.
+fn browser_hint(error: &rustls::Error) -> &'static str {
+    use rustls::PeerMisbehaved::{
+        IllegalHelloRetryRequestWithUnofferedNamedGroup, SelectedUnofferedCipherSuite,
+    };
+    match error {
+        rustls::Error::PeerMisbehaved(
+            SelectedUnofferedCipherSuite | IllegalHelloRetryRequestWithUnofferedNamedGroup,
+        ) => {
+            "; the server probably chose something that browsers offer but shoes does not \
+             support, and client_hello: rustls offers only what shoes supports"
+        }
+        _ => "",
     }
 }
 

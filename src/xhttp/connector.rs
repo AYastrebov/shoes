@@ -48,7 +48,7 @@ impl Security {
                 }
                 let stream = CryptoTlsStream::handshake(
                     stream,
-                    TlsConnection::new(connection),
+                    TlsConnection::new_client(connection, config),
                     TlsReadMode::Stream,
                     &[],
                 )
