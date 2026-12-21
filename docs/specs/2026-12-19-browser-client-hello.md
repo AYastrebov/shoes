@@ -294,8 +294,10 @@ For the changelog and `protocols/reality.md` in both languages:
 
 Beyond the hook, this needs:
 
-- **ALPN.** It follows the configuration. Without `h2`, ALPS is left out, as
-  Chrome does. Xray and sing-box both carry special code for this case.
+- **ALPN.** It follows the configuration. XHTTP over HTTP/2 offers `h2` and
+  `http/1.1` with a browser profile, since no browser offers `h2` alone. Without
+  `h2`, ALPS is left out, as Chrome does. Xray and sing-box both carry special code
+  for this case.
 - **ALPS.** A server that accepts it expects a client EncryptedExtensions
   message, which rustls does not send. Confirmed 2026-12-21: with `h2`, Google and
   YouTube answer the Chrome hello with `UnexpectedMessage`, and accept it once

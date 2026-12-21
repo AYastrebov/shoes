@@ -115,7 +115,7 @@ protocol:
 
 只有 ClientHello 及其要求的握手消息模仿浏览器，HTTP 头和后续流量并不模仿。比较两者的服务器或 CDN 可能会区别对待此类客户端。
 
-**ALPN** 取自 `alpn_protocols`。浏览器总是发送 ALPN，因此不发送它的客户端很显眼，shoes 会记录警告。服务器两者都接受时使用 `[h2, http/1.1]`，WebSocket 使用 `[http/1.1]`。XHTTP 自行设置其 HTTP 版本对应的单一协议。Chrome 仅在提供 `h2` 时提供 ALPS。
+**ALPN** 取自 `alpn_protocols`。浏览器总是发送 ALPN，因此不发送它的客户端很显眼，shoes 会记录警告。服务器两者都接受时使用 `[h2, http/1.1]`，WebSocket 使用 `[http/1.1]`。XHTTP 自行设置 ALPN：使用 HTTP/2 时，浏览器配置与浏览器一样提供 `[h2, http/1.1]`；如果服务器选择 `http/1.1`，连接会失败。Chrome 仅在提供 `h2` 时提供 ALPS。
 
 浏览器列出的密钥交换组是固定的，因此 `chrome` 或 `firefox` 与 `key_exchange_groups` 同时使用会报错。
 

@@ -1183,6 +1183,91 @@ mod tests {
     }
 
     #[test]
+    fn browser_carriers_offer_the_alpn_a_browser_does() {
+        let resolver: Arc<dyn crate::resolver::Resolver> =
+            Arc::new(crate::resolver::NativeResolver::new());
+        let both = Some(&["h2", "http/1.1"][..]);
+        for (hello, version, configured, expected) in [
+            ("chrome", "auto", None, both),
+            ("firefox", "auto", None, both),
+            ("chrome", "h2", None, both),
+            ("chrome", "auto", both, both),
+            ("firefox", "h2", both, both),
+            // An explicit list is sent as it is.
+            ("chrome", "auto", Some(&["h2"][..]), Some(&["h2"][..])),
+            ("chrome", "h1", None, Some(&["http/1.1"][..])),
+            ("chrome", "h1", both, None),
+            ("chrome", "h2", Some(&["http/1.1", "h2"][..]), None),
+            ("rustls", "auto", None, Some(&["h2"][..])),
+            ("rustls", "auto", both, None),
+        ] {
+            let mut protocol = json!({
+                "type": "tls", "client_hello": hello,
+                "protocol": {"type": "xhttp", "http_version": version,
+                    "protocol": {"type": "socks"}}
+            });
+            if let Some(configured) = configured {
+                protocol["alpn_protocols"] = configured.into();
+            }
+            let config = crate::config::test_support::from_json(
+                json!({"address": "origin.example:443", "protocol": protocol}),
+            )
+            .unwrap();
+            let offered = super::super::connector::build(&config, resolver.clone())
+                .ok()
+                .map(|client| {
+                    let Security::Tls { config, .. } = &client.unwrap().0.security else {
+                        panic!("expected TLS carrier");
+                    };
+                    config.alpn_protocols.clone()
+                });
+            let expected =
+                expected.map(|list| list.iter().map(|name| name.as_bytes().to_vec()).collect());
+            assert_eq!(offered, expected, "{hello} {version} {configured:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_carrier_refuses_a_server_that_chooses_http1() {
+        let resolver: Arc<dyn crate::resolver::Resolver> =
+            Arc::new(crate::resolver::NativeResolver::new());
+        let config = crate::config::test_support::from_json(json!({
+            "address": "origin.example:443",
+            "protocol": {"type": "tls", "client_hello": "chrome", "verify": false,
+                "protocol": {"type": "xhttp", "protocol": {"type": "socks"}}}
+        }))
+        .unwrap();
+        let (client, _) = super::super::connector::build(&config, resolver)
+            .unwrap()
+            .unwrap();
+        for (alpn, accepted) in [("h2", true), ("http/1.1", false)] {
+            let certificate =
+                rcgen::generate_simple_self_signed(vec!["origin.example".into()]).unwrap();
+            let mut server = shoes_test_support::tls::server_builder(&[&rustls::version::TLS13])
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![certificate.cert.der().clone()],
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(
+                        certificate.signing_key.serialize_der(),
+                    )
+                    .into(),
+                )
+                .unwrap();
+            server.alpn_protocols = vec![alpn.into()];
+            let (near, far) = tokio::io::duplex(65536);
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+            let endpoint = NetLocation::from_str("origin.example:443", None).unwrap();
+            let (result, _) = tokio::join!(
+                client
+                    .security
+                    .wrap(Box::new(near), &endpoint, client.version),
+                acceptor.accept(far)
+            );
+            assert_eq!(result.is_ok(), accepted, "{alpn}");
+        }
+    }
+
+    #[test]
     fn default_client_admission_is_uncapped() {
         let config =
             crate::config::test_support::from_json(json!({"protocol": {"type": "socks"}})).unwrap();

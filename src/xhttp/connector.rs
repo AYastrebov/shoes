@@ -4,6 +4,7 @@ use super::client::Client;
 use crate::{
     address::NetLocation,
     async_stream::AsyncStream,
+    client_hello::ClientHello,
     config::xhttp::{XhttpMode, XhttpVersion, invalid},
     config::{GlobalLimits, ResolvedClientConfig, ResolvedClientProxyConfig, Transport},
     crypto::{CryptoTlsStream, TlsConnection, TlsReadMode},
@@ -148,15 +149,29 @@ pub(crate) fn build_with_limits(
                 XhttpVersion::H2 => "h2",
                 _ => return Err(invalid("H3 cannot be wrapped in TLS")),
             };
-            if !explicit_alpn.is_empty() && explicit_alpn != [alpn] {
+            let client_hello =
+                ClientHello::for_tls(tls.client_hello, !tls.key_exchange_groups.is_default())?;
+            // Browsers never offer h2 alone. A server that picks http/1.1 is refused
+            // after the handshake.
+            let browser_h2 = client_hello != ClientHello::Rustls && version == XhttpVersion::H2;
+            let default_alpn: &[&str] = if browser_h2 {
+                &["h2", "http/1.1"]
+            } else {
+                &[alpn]
+            };
+            let alpn = if explicit_alpn.is_empty() {
+                default_alpn.iter().map(|name| name.to_string()).collect()
+            } else if explicit_alpn == [alpn] || explicit_alpn == default_alpn {
+                explicit_alpn
+            } else {
                 return Err(invalid(
                     "XHTTP TLS ALPN must select the configured HTTP version",
                 ));
-            }
+            };
             let client = crate::rustls_config_util::try_create_client_config_with_hello(
                 tls.verify,
                 tls.server_fingerprints.clone().into_vec(),
-                vec![alpn.into()],
+                alpn,
                 sni.is_some(),
                 tls.key
                     .clone()
@@ -164,10 +179,7 @@ pub(crate) fn build_with_limits(
                     .map(|(k, c)| (k.into_bytes(), c.into_bytes())),
                 false,
                 &tls.key_exchange_groups,
-                crate::client_hello::ClientHello::for_tls(
-                    tls.client_hello,
-                    !tls.key_exchange_groups.is_default(),
-                )?,
+                client_hello,
             )?;
             let name = crate::tcp::tcp_client_handler_factory::tls_verification_name(
                 sni.clone(),

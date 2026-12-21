@@ -123,8 +123,10 @@ hello may treat such a client differently from either.
 
 **ALPN** is taken from `alpn_protocols`. Browsers always send it, so a client
 without it stands out, and shoes logs a warning. Use `[h2, http/1.1]` where the
-server accepts either, and `[http/1.1]` for WebSocket. XHTTP sets the single
-protocol of its HTTP version itself. Chrome offers ALPS only together with `h2`.
+server accepts either, and `[http/1.1]` for WebSocket. XHTTP sets ALPN itself:
+over HTTP/2 a browser profile offers `[h2, http/1.1]`, as browsers do, and the
+connection fails if the server picks `http/1.1`. Chrome offers ALPS only together
+with `h2`.
 
 Browsers list fixed key exchange groups, so combining `chrome` or `firefox`
 with `key_exchange_groups` is an error.
