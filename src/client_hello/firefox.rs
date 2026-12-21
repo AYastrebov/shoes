@@ -45,6 +45,8 @@ pub(super) static PROFILE: Profile = Profile {
                 0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601,
             ]),
         ),
+        // cookie, only in answer to a HelloRetryRequest that has one; NSS puts it here
+        Extension(44, Body::Keep),
         // psk_key_exchange_modes: psk_dhe_ke
         Extension(45, Body::Fixed(&[1, 1])),
         // record_size_limit: the TLS 1.3 maximum

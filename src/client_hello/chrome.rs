@@ -50,6 +50,8 @@ pub(super) static PROFILE: Profile = Profile {
         Extension(17613, Body::Fixed(&[0, 3, 2, b'h', b'2'])),
         // trust_anchors
         Extension(51764, Body::Fixed(TRUST_ANCHORS)),
+        // cookie, only in answer to a HelloRetryRequest that has one
+        Extension(44, Body::Keep),
         // encrypted_client_hello
         Extension(
             65037,

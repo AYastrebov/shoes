@@ -284,14 +284,81 @@ fn firefox_varies_what_the_browser_varies() {
     }
 }
 
+/// Replaces or adds an extension in an encoded hello.
+fn with_extension(hello: &[u8], typ: u16, body: &[u8]) -> Vec<u8> {
+    let parsed = Hello::parse(hello).unwrap();
+    let mut extensions = parsed.extensions.clone();
+    match extensions.iter_mut().find(|(t, _)| *t == typ) {
+        Some(extension) => extension.1 = body,
+        None => extensions.push((typ, body)),
+    }
+    let mut out = parsed.prefix.to_vec();
+    out.extend((parsed.cipher_suites.len() as u16).to_be_bytes());
+    out.extend(parsed.cipher_suites);
+    out.extend(parsed.compression_methods);
+    let mut list = Vec::new();
+    for (typ, body) in extensions {
+        list.extend(typ.to_be_bytes());
+        list.extend((body.len() as u16).to_be_bytes());
+        list.extend(body);
+    }
+    out.extend((list.len() as u16).to_be_bytes());
+    out.extend(list);
+    let len = (out.len() - 4) as u32;
+    out[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
+    out
+}
+
 #[test]
-fn browsers_refuse_a_second_hello() {
-    for profile in [&chrome::PROFILE, &firefox::PROFILE] {
-        assert!(profile.shape(CHROME, None).is_ok());
-        assert!(profile.shape(CHROME, Some(CHROME)).is_err());
-        for len in [0, 38, 70, 100, CHROME.len() - 1] {
-            assert!(profile.shape(&CHROME[..len], None).is_err());
+fn a_second_hello_changes_only_the_key_shares_and_cookie() {
+    // One P-384 share, as rustls sends after a HelloRetryRequest.
+    let mut share = vec![0, 101, 0, 24, 0, 97];
+    share.extend([4; 97]);
+    let cookie = [0, 3, 1, 2, 3];
+    for (profile, capture) in [(&chrome::PROFILE, CHROME), (&firefox::PROFILE, FIREFOX)] {
+        let mut positions = BTreeSet::new();
+        for _ in 0..20 {
+            let first = profile.shape(capture, None).unwrap();
+            let own = with_extension(&with_extension(capture, 51, &share), 44, &cookie);
+            let second = profile.shape(&own, Some(&first)).unwrap();
+            let first = Hello::parse(&first).unwrap();
+            let second = Hello::parse(&second).unwrap();
+            assert_eq!(second.cipher_suites, first.cipher_suites);
+            assert_eq!(second.extension(51), Some(&share[..]));
+            assert_eq!(second.extension(44), Some(&cookie[..]));
+            positions.insert(second.extensions.iter().position(|(t, _)| *t == 44));
+            let unchanged: Vec<_> = second
+                .extensions
+                .iter()
+                .filter(|(typ, _)| *typ != 44)
+                .map(|&(typ, body)| (typ, if typ == 51 { &[] } else { body }))
+                .collect();
+            let expected: Vec<_> = first
+                .extensions
+                .iter()
+                .map(|&(typ, body)| (typ, if typ == 51 { &[] } else { body }))
+                .collect();
+            assert_eq!(unchanged, expected);
         }
+        // Chrome permutes the cookie with the rest; Firefox has a fixed place for it.
+        assert_eq!(positions.len() > 1, profile.grease_and_shuffle);
+    }
+}
+
+#[test]
+fn a_truncated_hello_is_refused() {
+    for profile in [&chrome::PROFILE, &firefox::PROFILE] {
+        let first = profile.shape(CHROME, None).unwrap();
+        for len in [0, 38, 70, 100] {
+            assert!(profile.shape(&CHROME[..len], None).is_err());
+            assert!(profile.shape(CHROME, Some(&first[..len])).is_err());
+        }
+        assert!(profile.shape(&CHROME[..CHROME.len() - 1], None).is_err());
+        assert!(
+            profile
+                .shape(CHROME, Some(&first[..first.len() - 1]))
+                .is_err()
+        );
     }
 }
 

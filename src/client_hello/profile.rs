@@ -32,7 +32,7 @@ pub(super) enum Body {
     SignatureSchemes(&'static [u16]),
     /// Supported versions, after any GREASE value.
     Versions(&'static [u16]),
-    /// rustls's shares, after any GREASE share.
+    /// rustls's shares, after a GREASE share in the first hello.
     KeyShares,
     GreaseEch(GreaseEch),
 }
@@ -62,6 +62,21 @@ struct Grease {
 }
 
 impl Grease {
+    /// The values a sent hello used, which the one answering a HelloRetryRequest
+    /// repeats.
+    fn of(hello: &Hello<'_>) -> Option<Self> {
+        let value = |bytes: &[u8]| Some(u16::from_be_bytes(*bytes.first_chunk()?));
+        Some(Self {
+            cipher_suite: value(hello.cipher_suites)?,
+            group: value(hello.extension(10)?.get(2..)?)?,
+            version: value(hello.extension(43)?.get(1..)?)?,
+            // Browsers that use GREASE here; Firefox is never asked.
+            signature_scheme: value(hello.extension(13)?.get(2..)?)?,
+            first_extension: hello.extensions.first()?.0,
+            last_extension: hello.extensions.last()?.0,
+        })
+    }
+
     fn new() -> Self {
         let mut rng = rand::rng();
         let mut value = || u16::from(rng.random::<u8>() & 0xf0 | 0x0a) * 0x0101;
@@ -83,21 +98,26 @@ impl Grease {
 
 impl ClientHelloShaper for &'static Profile {
     fn shape(&self, hello: &[u8], previous: Option<&[u8]>) -> Result<Vec<u8>, Error> {
-        if previous.is_some() {
-            // A second hello must repeat the first one's GREASE values and order.
-            return Err(Error::General(
-                "browser ClientHello cannot answer a HelloRetryRequest".into(),
-            ));
-        }
-        self.encode(hello)
+        self.encode(hello, previous)
             .ok_or_else(|| Error::General("cannot read the TLS library's ClientHello".into()))
     }
 }
 
 impl Profile {
-    fn encode(&self, hello: &[u8]) -> Option<Vec<u8>> {
+    /// `previous` is the first hello as sent, when answering a HelloRetryRequest.
+    /// RFC 8446 section 4.1.2 then allows only the key shares and cookie to change,
+    /// so GREASE values, GREASE ECH and the extension order are repeated.
+    fn encode(&self, hello: &[u8], previous: Option<&[u8]>) -> Option<Vec<u8>> {
         let own = Hello::parse(hello)?;
-        let grease = self.grease_and_shuffle.then(Grease::new);
+        let previous = match previous {
+            Some(previous) => Some(Hello::parse(previous)?),
+            None => None,
+        };
+        let grease = match (self.grease_and_shuffle, &previous) {
+            (false, _) => None,
+            (true, None) => Some(Grease::new()),
+            (true, Some(previous)) => Some(Grease::of(previous)?),
+        };
         let grease = grease.as_ref();
 
         let mut extensions = Vec::with_capacity(self.extensions.len());
@@ -120,19 +140,28 @@ impl Profile {
                 }
                 Body::KeyShares => {
                     let mut shares = Vec::new();
-                    if let Some(grease) = grease {
+                    // BoringSSL sends the GREASE share only in the first hello.
+                    if let (Some(grease), None) = (grease, &previous) {
                         shares.extend(grease.group.to_be_bytes());
                         shares.extend([0, 1, 0]);
                     }
                     shares.extend(own.extension(*typ)?.get(2..)?);
                     with_u16_len(&shares)
                 }
-                Body::GreaseEch(ech) => ech.encode()?,
+                Body::GreaseEch(ech) => {
+                    match previous.as_ref().and_then(|hello| hello.extension(*typ)) {
+                        Some(body) => body.to_vec(),
+                        None => ech.encode()?,
+                    }
+                }
             };
             extensions.push((*typ, body));
         }
         if let Some(grease) = grease {
-            extensions.shuffle(&mut rand::rng());
+            match &previous {
+                None => extensions.shuffle(&mut rand::rng()),
+                Some(previous) => repeat_order(&mut extensions, previous),
+            }
             extensions.insert(0, (grease.first_extension, Vec::new()));
             extensions.push((grease.last_extension, vec![0]));
         }
@@ -153,6 +182,21 @@ impl Profile {
         out[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
         Some(out)
     }
+}
+
+/// Orders extensions as `previous` had them. One it did not have, which can only
+/// be the cookie, lands anywhere, as it would in Chrome's permutation.
+fn repeat_order(extensions: &mut Vec<(u16, Vec<u8>)>, previous: &Hello<'_>) {
+    let position = |typ| previous.extensions.iter().position(|(t, _)| *t == typ);
+    let (mut kept, added): (Vec<_>, Vec<_>) = std::mem::take(extensions)
+        .into_iter()
+        .partition(|(typ, _)| position(*typ).is_some());
+    kept.sort_by_key(|(typ, _)| position(*typ));
+    for extension in added {
+        let at = rand::rng().random_range(0..=kept.len());
+        kept.insert(at, extension);
+    }
+    *extensions = kept;
 }
 
 impl GreaseEch {
