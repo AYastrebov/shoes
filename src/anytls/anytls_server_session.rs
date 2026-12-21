@@ -946,7 +946,7 @@ impl AnyTlsSession {
 
         let prepared =
             match crate::routing::ingress::PreparedUdp::new(&self.proxy_provider, destination) {
-                Ok(prepared) => prepared,
+                Ok(prepared) => prepared.with_source(self.peer),
                 Err(error) => {
                     self.fail_udp(&mut stream, false, &format!("UDP connect failed: {error}"))
                         .await;

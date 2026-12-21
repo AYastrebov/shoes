@@ -320,7 +320,8 @@ pub(crate) async fn process_stream_with_permit<AS: AsyncStream + 'static>(
             let mut server_stream = crate::routing::ingress::PeekMessageStream::new(server_stream);
             let setup = crate::util::timeout_stream_setup(async {
                 let prepared =
-                    crate::routing::ingress::PreparedUdp::new(&proxy_selector, remote_location)?;
+                    crate::routing::ingress::PreparedUdp::new(&proxy_selector, remote_location)?
+                        .with_source(source);
                 if prepared.needs_sniff(&proxy_selector) && server_need_initial_flush {
                     futures::future::poll_fn(|cx| {
                         std::pin::Pin::new(&mut server_stream).poll_flush_message(cx)

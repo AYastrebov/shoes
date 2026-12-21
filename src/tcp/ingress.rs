@@ -94,6 +94,9 @@ impl PreparedTcp {
 
     pub(crate) fn with_source(mut self, source: Option<std::net::SocketAddr>) -> Self {
         self.source = source;
+        if let IngressTarget::Forward(target) = &mut self.target {
+            target.traffic.set_source(source);
+        }
         self
     }
 

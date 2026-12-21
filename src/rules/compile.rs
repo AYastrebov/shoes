@@ -141,6 +141,17 @@ impl Compiler {
                 }
                 Kind::Ips(ranges.finish(), false)
             }
+            Expression::SourceIpCidr(v) => {
+                self.strings(&v)?;
+                let mut ranges = IpRanges::default();
+                for cidr in v {
+                    ranges.add_cidr(&cidr)?;
+                }
+                if ranges.is_empty() {
+                    return Err(invalid("source_ip_cidr requires at least one CIDR"));
+                }
+                Kind::Sources(ranges.finish())
+            }
             Expression::Ranges(ranges, no_resolve) => {
                 self.charge(
                     ranges.v4.capacity() * 16 + ranges.v6.capacity() * 64,

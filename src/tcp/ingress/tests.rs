@@ -629,3 +629,56 @@ async fn local_dns_is_ready_without_a_query_and_fake_names_are_probed() {
     assert!(routed.setup.is_none());
     assert_eq!(routed.prefix, hello);
 }
+
+#[tokio::test]
+async fn source_rules_route_by_client_address_without_caching_by_destination() {
+    use crate::rules::{Compiler, Expression};
+    let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+    let device = NetLocation::from_str("127.0.0.1:1001", None).unwrap();
+    let rest = NetLocation::from_str("127.0.0.1:1002", None).unwrap();
+    let rule = |condition, destination: &NetLocation| {
+        ConnectRule::compiled(
+            Compiler::default().compile(condition).unwrap(),
+            false,
+            ConnectAction::new_allow(
+                Some(destination.clone()),
+                crate::tcp::chain_builder::build_direct_chain_group(resolver.clone()),
+            ),
+        )
+    };
+    // Forced caching must still not reuse one client's decision for another.
+    let selector = ClientProxySelector::with_options(
+        vec![
+            rule(
+                Expression::SourceIpCidr(vec!["10.0.0.2/32".into(), "fd00::/8".into()]),
+                &device,
+            ),
+            rule(Expression::AnyDestination(true), &rest),
+        ],
+        true,
+    );
+    let target = NetLocation::from_str(TARGET, None).unwrap();
+    for (source, expected) in [
+        (Some("10.0.0.2:5000"), &device),
+        (Some("10.0.0.3:5000"), &rest),
+        (Some("[fd00::7]:5000"), &device),
+        (Some("[::ffff:10.0.0.2]:5000"), &device),
+        (None, &rest),
+        (Some("10.0.0.2:6000"), &device),
+    ] {
+        let source = source.map(|source| source.parse().unwrap());
+        let route = PreparedTcp::new(&selector, target.clone(), Vec::new())
+            .unwrap()
+            .with_source(source)
+            .route(&mut tokio::io::empty(), &selector, &resolver)
+            .await
+            .unwrap();
+        let TcpRouteTarget::Forward(ConnectDecision::Allow {
+            remote_location, ..
+        }) = route.target
+        else {
+            panic!("{source:?} was not forwarded");
+        };
+        assert_eq!(remote_location.location(), expected, "{source:?}");
+    }
+}

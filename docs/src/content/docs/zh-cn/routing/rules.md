@@ -209,6 +209,23 @@ rules:
 迁移：旧版 `*.x` 和 `.x` 掩码在启动和重新加载时被拒绝；将它们显式替换为 `subdomains` 或 `domain_pattern`。裸露的掩码仍然包括顶点和后代。旧版 `/0` 掩码在没有 DNS 的情况下仍保持通用，但类型 `ip_cidr: ["::/0"]` 仅限 IPv6，并且需要 IP。其他旧版 IPv6 掩码不再通过数字重叠来匹配 IPv4；仅映射的旧掩码标准化为 IPv4，并带有警告。显式类型化映射 IPv6 谓词必须使用 IPv4 拼写。即使使用全部规则，现在也会拒绝提供的无效主机名（包括非 ASCII、空格、空标签和过长）；使用 A-label/punycode 名称。无效的嗅探提示将被忽略。匹配会去除一个根点并小写 ASCII，而不更改拨号目标。
 
 <a id="local-rule-sources"></a>
+<a id="source-addresses"></a>
+
+`source_ip_cidr` 匹配发起该流的客户端地址，可为单个 CIDR 或备选列表。在 TUN 上即被捕获数据包的源地址，因此网关可以按设备路由：
+
+```yaml
+rules:
+  - conditions:
+      all:
+        - source_ip_cidr: ["192.168.1.50/32", "192.168.1.64/26"]
+        - domain_suffix: [example.com]
+    client_chain: proxy
+  - conditions: {any_destination: true}
+    client_chain: direct
+```
+
+在 WireGuard 监听器上它是对端的内层地址，在其他服务器上是连接套接字的地址；经过 NAT 或其他代理时，这是上一跳而非原始设备。IPv4 映射的 IPv6 客户端匹配 IPv4 范围。它不会触发 DNS；入站无法得知客户端地址时不匹配，此时 `not: {source_ip_cidr: ...}` 匹配。空列表会被拒绝。带有源地址规则的监听器不会在流之间复用路由决策。
+
 ### 本地规则源
 
 声明一个包含匹配表达式和文件路径的无操作 `rule_source_group`，或者在 `conditions`/`masks` 下或与 `action` 一起加载内联文件。在重新加载停止现有监听器之前，在验证期间读取和编译源，包括 `--dry-run`。无效来源拒绝该候选人。自动重新加载监视导入的文件和配置。可解析的被拒绝的候选者会监视其源路径，因此创建或修复丢失的文件可以恢复，而无需再次进行配置编辑。活动源将持续受到监视，直至替代源激活。 `--no-reload` 禁用自动完全重新加载； SIGHUP 仍会重新加载，并且实时服务器证书轮换仍保持启用状态。已建立的连接将保留其原始规则，直至耗尽。新的路由缓存属于新的配置；假DNS池单独保存。

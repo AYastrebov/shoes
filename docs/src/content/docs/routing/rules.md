@@ -327,11 +327,36 @@ rules:
 Leaves: `masks` (address shorthand), `domain` (exact), `domain_suffix` (apex and descendants), `subdomains`
 (descendants only), `domain_pattern` (`*` matches one label), `domain_keyword`,
 `domain_regex`, `ip_cidr`, `destination_port`, `destination_port_range`
-(inclusive `"8000:9000"`), `network`, `protocol`, and `any_destination: true`. Native domain literals
+(inclusive `"8000:9000"`), `network`, `protocol`, `source_ip_cidr`, and `any_destination: true`. Native domain literals
 and keywords are case-insensitive. Regexes are unanchored and case-sensitive
 unless they enable case folding; backreferences, lookaround and non-ASCII
 patterns are unsupported. Typed ports are 1-65535. Empty sets match nothing;
 empty `all`/`any` nodes and empty `masks` lists are rejected.
+
+<a id="source-addresses"></a>
+
+`source_ip_cidr` matches the address of the client that opened the flow, as one
+CIDR or a list of alternatives. On a TUN that is the source address of the
+captured packet, which makes per-device routing possible on a gateway:
+
+```yaml
+rules:
+  - conditions:
+      all:
+        - source_ip_cidr: ["192.168.1.50/32", "192.168.1.64/26"]
+        - domain_suffix: [example.com]
+    client_chain: proxy
+  - conditions: {any_destination: true}
+    client_chain: direct
+```
+
+On a WireGuard listener it is the peer's inner address, and on other servers
+the address of the connecting socket, which behind NAT or another proxy is
+that hop rather than the original device. IPv4-mapped IPv6 clients match IPv4
+ranges. It never triggers DNS, and it does not match when the inbound cannot
+name its client, so `not: {source_ip_cidr: ...}` matches there. An empty list
+is rejected. A listener with a source rule does not reuse routing decisions
+across flows.
 
 Policies still use first-match order. Inside one policy, a known OR match or AND
 miss can avoid DNS, regardless of predicate order. An earlier unresolved policy

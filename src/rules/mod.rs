@@ -50,17 +50,25 @@ impl Protocol {
 pub struct Traffic {
     pub network: Network,
     pub protocol: Option<Protocol>,
+    /// Address of the client that opened the flow, when the inbound knows it.
+    pub source: Option<IpAddr>,
 }
 
 impl Traffic {
     pub const TCP: Self = Self {
         network: Network::Tcp,
         protocol: None,
+        source: None,
     };
     pub const UDP: Self = Self {
         network: Network::Udp,
         protocol: None,
+        source: None,
     };
+
+    pub(crate) fn set_source(&mut self, source: Option<std::net::SocketAddr>) {
+        self.source = source.map(|address| address.ip().to_canonical());
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -74,6 +82,7 @@ pub enum Expression {
     DomainKeyword(Vec<String>),
     DomainRegex(Vec<String>),
     IpCidr(Vec<String>),
+    SourceIpCidr(Vec<String>),
     DestinationPort(Vec<u16>),
     DestinationPortRange(Vec<String>),
     Network(Vec<Network>),
@@ -165,6 +174,7 @@ pub struct Dependencies {
     pub ip: bool,
     pub network: bool,
     pub protocol: bool,
+    pub source: bool,
 }
 
 #[derive(Debug)]
@@ -181,6 +191,7 @@ pub(crate) enum Kind {
     Keywords(aho_corasick::AhoCorasick),
     Regex(regex_automata::meta::Regex),
     Ips(IpRanges, bool),
+    Sources(IpRanges),
     Ports(Box<[(u16, u16)]>),
     Networks(u8),
     Protocols(u8),
@@ -198,7 +209,9 @@ impl Predicate {
                 Kind::Domains(names, _) => names.retained_bytes(),
                 Kind::Keywords(matcher) => matcher.memory_usage(),
                 Kind::Regex(matcher) => matcher.memory_usage(),
-                Kind::Ips(ranges, _) => ranges.v4.capacity() * 8 + ranges.v6.capacity() * 32,
+                Kind::Ips(ranges, _) | Kind::Sources(ranges) => {
+                    ranges.v4.capacity() * 8 + ranges.v6.capacity() * 32
+                }
                 Kind::Ports(ports) => ports.len() * 4,
                 Kind::ByPort(children) => {
                     children.iter().map(|(_, p)| p.retained_bytes() + 16).sum()
@@ -252,6 +265,10 @@ impl Predicate {
                 network: true,
                 ..Dependencies::default()
             },
+            Kind::Sources(_) => Dependencies {
+                source: true,
+                ..Dependencies::default()
+            },
             Kind::Protocols(_) => Dependencies {
                 protocol: true,
                 ..Dependencies::default()
@@ -274,6 +291,7 @@ impl Predicate {
             ip: a.ip || b.ip,
             network: a.network || b.network,
             protocol: a.protocol || b.protocol,
+            source: a.source || b.source,
         })
     }
 
@@ -298,6 +316,10 @@ impl Predicate {
             Kind::Protocols(values) => traffic
                 .and_then(|t| t.protocol)
                 .is_some_and(|p| values & (1 << p as u8) != 0),
+            // An inbound that cannot name its client never matches a source range.
+            Kind::Sources(ranges) => traffic
+                .and_then(|t| t.source)
+                .is_some_and(|source| ranges.contains(source)),
             Kind::Domains(names, kind) => name.is_some_and(|name| names.matches(name, *kind)),
             Kind::Keywords(keywords) => name.is_some_and(|name| keywords.is_match(name)),
             Kind::Regex(regex) => name.is_some_and(|name| regex.is_match(name.as_bytes())),

@@ -84,10 +84,12 @@ async fn udp_protocol_notes_require_classification() {
             Traffic {
                 network: Network::Udp,
                 protocol: Some(Protocol::Stun),
+                source: None,
             },
             Traffic {
                 network: Network::Udp,
                 protocol: Some(Protocol::Dtls),
+                source: None,
             },
         ] {
             let notes = registry.start_notes().unwrap();
@@ -159,10 +161,12 @@ async fn traffic_rules_do_not_share_destination_cache_or_resolve_on_network_miss
                 Traffic {
                     network: Network::Udp,
                     protocol: Some(Protocol::Stun),
+                    source: None,
                 },
                 Traffic {
                     network: Network::Udp,
                     protocol: Some(Protocol::Dtls),
+                    source: None,
                 },
             ] {
                 let mut target = prepared(&selector, "unresolved.example:443");
@@ -242,6 +246,7 @@ async fn protocol_match_survives_dns_reevaluation_and_misses_skip_resolution() {
             Traffic {
                 network: Network::Udp,
                 protocol: Some(Protocol::Dtls),
+                source: None,
             },
             false,
         ),
@@ -249,6 +254,7 @@ async fn protocol_match_survives_dns_reevaluation_and_misses_skip_resolution() {
             Traffic {
                 network: Network::Udp,
                 protocol: Some(Protocol::Stun),
+                source: None,
             },
             true,
         ),

@@ -113,6 +113,7 @@ impl Expression {
                     "domain_keyword" => decode(value).map(Self::DomainKeyword),
                     "domain_regex" => decode(value).map(Self::DomainRegex),
                     "ip_cidr" => decode(value).map(Self::IpCidr),
+                    "source_ip_cidr" => decode_alternatives(value).map(Self::SourceIpCidr),
                     "destination_port" => decode(value).map(Self::DestinationPort),
                     "destination_port_range" => decode(value).map(Self::DestinationPortRange),
                     "network" => decode_alternatives(value).map(Self::Network),
@@ -179,6 +180,72 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn source_conditions_match_the_client_address_only() {
+        use crate::rules::{Compiler, Outcome, Traffic};
+        let from = |source: &str| {
+            let mut traffic = Traffic::UDP;
+            traffic.set_source(Some(format!("{source}:5000").parse().unwrap()));
+            Some(traffic)
+        };
+        for value in [
+            json!({"source_ip_cidr": ["192.168.1.0/24", "fd00::/8"]}),
+            json!({"any": [{"source_ip_cidr": "192.168.1.0/24"}, {"source_ip_cidr": "fd00::/8"}]}),
+        ] {
+            let rule: crate::config::RuleConfig =
+                serde_json::from_value(json!({"conditions": value})).unwrap();
+            let encoded = serde_json::to_value(&rule).unwrap();
+            let mut restored: crate::config::RuleConfig = serde_json::from_value(encoded).unwrap();
+            restored.compile(&mut Compiler::default()).unwrap();
+            let predicate = restored.criteria.compiled.unwrap();
+            assert!(predicate.dependencies.source);
+            assert!(!predicate.dependencies.ip && !predicate.dependencies.hostname);
+            // The destination is inside the range; only the client decides.
+            let destination = Some("192.168.1.9".parse().unwrap());
+            for (traffic, expected) in [
+                (from("192.168.1.20"), Outcome::Match),
+                (from("[fd00::1]"), Outcome::Match),
+                // An IPv4 client seen through a dual-stack socket.
+                (from("[::ffff:192.168.1.20]"), Outcome::Match),
+                (from("192.168.2.20"), Outcome::Miss),
+                (from("[2001:db8::1]"), Outcome::Miss),
+                // An inbound that does not know its client, and matching without traffic.
+                (Some(Traffic::TCP), Outcome::Miss),
+                (None, Outcome::Miss),
+            ] {
+                assert_eq!(
+                    predicate.evaluate_with_traffic(None, destination, 443, traffic),
+                    expected
+                );
+            }
+        }
+        let mut compiler = Compiler::default();
+        let exclusion = compiler
+            .compile(
+                Expression::from_config(json!({"not": {"source_ip_cidr": "192.168.1.0/24"}}))
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            exclusion.evaluate_with_traffic(None, None, 1, from("192.168.1.20")),
+            Outcome::Miss
+        );
+        assert_eq!(
+            exclusion.evaluate_with_traffic(None, None, 1, Some(Traffic::TCP)),
+            Outcome::Match
+        );
+        for value in [
+            json!({"source_ip_cidr": []}),
+            json!({"source_ip_cidr": "example.com"}),
+            json!({"source_ip_cidr": "192.168.1.0/33"}),
+            json!({"source_ip_cidr": 7}),
+        ] {
+            let compiled = Expression::from_config(value.clone())
+                .and_then(|expression| Compiler::default().compile(expression));
+            assert!(compiled.is_err(), "{value}");
+        }
+    }
+
+    #[test]
     fn traffic_conditions_parse_compose_and_round_trip() {
         use crate::rules::{Compiler, Network, Outcome, Protocol, Traffic};
         for field in ["conditions", "masks"] {
@@ -202,6 +269,7 @@ mod tests {
                     Traffic {
                         network: Network::Udp,
                         protocol: Some(Protocol::Stun),
+                        source: None,
                     },
                     Outcome::Match,
                 ),
@@ -209,6 +277,7 @@ mod tests {
                     Traffic {
                         network: Network::Udp,
                         protocol: Some(Protocol::Dtls),
+                        source: None,
                     },
                     Outcome::Match,
                 ),

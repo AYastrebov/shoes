@@ -322,8 +322,10 @@ impl ClientProxySelector {
         let has_protocol_rules = rules
             .iter()
             .any(|rule| rule.predicate.dependencies.protocol);
-        let traffic_dependent =
-            has_protocol_rules || rules.iter().any(|rule| rule.predicate.dependencies.network);
+        let traffic_dependent = has_protocol_rules
+            || rules.iter().any(|rule| {
+                rule.predicate.dependencies.network || rule.predicate.dependencies.source
+            });
         let cache = if !traffic_dependent
             && cache_capacity != 0
             && (force_cache || rules.len() > CACHE_RULE_THRESHOLD)

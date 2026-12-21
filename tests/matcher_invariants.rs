@@ -49,12 +49,12 @@ fn traffic_sets_and_composites_match_membership_with_and_without_traffic() {
                     Some(Traffic::TCP),
                     Some(Traffic::UDP),
                     Some(Traffic {
-                        network: Network::Udp,
                         protocol: Some(Protocol::Stun),
+                        ..Traffic::UDP
                     }),
                     Some(Traffic {
-                        network: Network::Udp,
                         protocol: Some(Protocol::Dtls),
+                        ..Traffic::UDP
                     }),
                 ] {
                     let network_matches = traffic.is_some_and(|t| networks.contains(&t.network));

@@ -793,3 +793,81 @@ async fn quic_server_name_and_label_reach_udp_rules() {
         }
     }
 }
+
+#[tokio::test]
+async fn source_rules_route_udp_by_client_address() {
+    use crate::control::catalog::RuleDescription;
+    use crate::control::flows::{FlowContext, FlowRegistry};
+    use tokio::io::AsyncWriteExt;
+    let resolver: Arc<dyn Resolver> = Arc::new(RealDns);
+    let device = NetLocation::from_str("127.0.0.1:1001", None).unwrap();
+    let rest = NetLocation::from_str("127.0.0.1:1002", None).unwrap();
+    let original = NetLocation::from_str("192.0.2.1:443", None).unwrap();
+    let registry = Arc::new(FlowRegistry::new(true));
+    let rule = |condition, destination: &NetLocation| {
+        let group = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone())
+            .with_description(Some(Arc::new(RuleDescription {
+                payload: "traffic".into(),
+                proxy: "DIRECT".into(),
+                context: Some(Arc::new(FlowContext {
+                    registry: registry.clone(),
+                    generation: 1,
+                    inbound: "test".into(),
+                    scope: "root".into(),
+                    protocol: "Socks5".into(),
+                })),
+            })));
+        ConnectRule::compiled(
+            Compiler::default().compile(condition).unwrap(),
+            false,
+            ConnectAction::new_allow(Some(destination.clone()), group),
+        )
+    };
+    let selector = ClientProxySelector::with_options(
+        vec![
+            rule(
+                Expression::SourceIpCidr(vec!["10.0.0.2/32".into()]),
+                &device,
+            ),
+            rule(Expression::AnyDestination(true), &rest),
+        ],
+        true,
+    );
+    for (source, expected) in [
+        (Some("10.0.0.2:5000"), &device),
+        (Some("10.0.0.3:5000"), &rest),
+        (None, &rest),
+        (Some("10.0.0.2:6000"), &device),
+    ] {
+        let source: Option<std::net::SocketAddr> = source.map(|source| source.parse().unwrap());
+        for fixed in [false, true] {
+            let stream = if fixed {
+                let (mut peer, inbound) = tokio::io::duplex(1024);
+                peer.write_all(&PacketMode::Fixed.packet(&original, b"payload"))
+                    .await
+                    .unwrap();
+                let mut inbound =
+                    PeekMessageStream::new(crate::vless::VlessMessageStream::new(inbound));
+                PreparedUdp::new(&selector, original.clone())
+                    .unwrap()
+                    .with_source(source)
+                    .route(&mut inbound, &selector, &resolver)
+                    .await
+                    .unwrap()
+                    .connect(&resolver)
+                    .await
+                    .unwrap()
+                    .stream
+            } else {
+                connect_udp_packet(&selector, original.clone(), &resolver, source, b"payload")
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(
+                stream.flow().unwrap().metadata.remote_destination,
+                expected.to_string(),
+                "{source:?}, fixed {fixed}"
+            );
+        }
+    }
+}

@@ -546,9 +546,10 @@ async fn handle_h2mux_udp(
 ) -> io::Result<()> {
     debug!("H2MUX UDP fixed: {}", destination);
 
-    let prepared = crate::routing::ingress::PreparedUdp::new(&proxy_selector, destination)?;
-    let optimistic = prepared.needs_sniff(&proxy_selector);
     let peer = stream.peer;
+    let prepared =
+        crate::routing::ingress::PreparedUdp::new(&proxy_selector, destination)?.with_source(peer);
+    let optimistic = prepared.needs_sniff(&proxy_selector);
     if optimistic {
         timeout_stream_setup(async {
             // An empty write emits status; write_all(&[]) would skip poll_write.

@@ -917,7 +917,8 @@ async fn handle_naive_stream<S: AsyncStream + 'static>(
                 let mut uot_v2_stream =
                     crate::routing::ingress::PeekMessageStream::new(UotV2Stream::new(stream));
                 let prepared =
-                    crate::routing::ingress::PreparedUdp::new(&proxy_selector, destination)?;
+                    crate::routing::ingress::PreparedUdp::new(&proxy_selector, destination)?
+                        .with_source(peer);
 
                 let route = crate::util::timeout_stream_setup(prepared.route(
                     &mut uot_v2_stream,

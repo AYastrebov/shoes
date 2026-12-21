@@ -26,6 +26,14 @@ impl PreparedUdp {
         })
     }
 
+    /// Names the client for source rules. Call before routing.
+    pub(crate) fn with_source(mut self, source: Option<std::net::SocketAddr>) -> Self {
+        if let IngressTarget::Forward(target) = &mut self.target {
+            target.traffic.set_source(source);
+        }
+        self
+    }
+
     pub(crate) fn needs_sniff(&self, selector: &ClientProxySelector) -> bool {
         wants_probe(selector, &self.target)
     }
@@ -218,6 +226,10 @@ pub(crate) async fn connect_prepared_udp(
     require_ip_reply: bool,
     source: Option<std::net::SocketAddr>,
 ) -> io::Result<UdpSetup> {
+    let mut target = target;
+    if let IngressTarget::Forward(target) = &mut target {
+        target.traffic.set_source(source);
+    }
     route_prepared_udp(selector, target, resolver, require_ip_reply)
         .await?
         .with_source(source)
