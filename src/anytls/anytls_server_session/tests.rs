@@ -818,6 +818,7 @@ async fn cancelled_flows_release_reads_and_egress_before_bounded_fin() {
             };
             let group = ClientChainGroup::new(vec![chain]).with_description(Some(Arc::new(
                 RuleDescription {
+                    label: "all".into(),
                     payload: "all".into(),
                     proxy: "DIRECT".into(),
                     context: Some(Arc::new(FlowContext {

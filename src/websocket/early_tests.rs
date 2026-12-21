@@ -1557,6 +1557,7 @@ async fn transport_metadata_survives_upgrade_and_prefix_wrapping() {
         start: String::new(),
         metadata: FlowMetadata::default(),
         chains: vec![],
+        rule: String::new(),
         rule_payload: String::new(),
         counters: FlowCounters::default(),
         cancel: tokio_util::sync::CancellationToken::new(),

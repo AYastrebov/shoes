@@ -478,6 +478,14 @@ async fn selectors_change_real_traffic_and_restore_after_restart() {
         snapshot["connections"][0]["chains"],
         json!(["east", "outbound"])
     );
+    let rules = api(fixture.api, "GET", "/rules", Value::Null).await.1;
+    let rule = snapshot["connections"][0]["rule"].as_str().unwrap();
+    assert!(rule.contains("0.0.0.0/0") && rule.ends_with(" => outbound"));
+    assert_eq!(rule, rules["rules"][0]["type"]);
+    assert_eq!(
+        snapshot["connections"][0]["rulePayload"],
+        rules["rules"][0]["payload"]
+    );
     fixture.select("west").await;
     let mut new = flow(fixture.entry, b'W').await;
     check_flow(&mut old, b'E').await;

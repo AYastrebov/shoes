@@ -451,6 +451,7 @@ async fn cancelled_flow_drops_a_blocked_initial_response() {
     );
     let group =
         ClientChainGroup::new(vec![chain]).with_description(Some(Arc::new(RuleDescription {
+            label: "all".into(),
             payload: "all".into(),
             proxy: "DIRECT".into(),
             context: Some(Arc::new(FlowContext {

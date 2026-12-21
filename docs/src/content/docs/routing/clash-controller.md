@@ -216,6 +216,13 @@ synthetic fake-DNS answers and ICMP are not represented as connections.
 Connection speeds are derived by the dashboard from successive byte counters.
 Process/GeoIP data is not fabricated.
 
+A connection's `rule` names the rule that matched and where it sends traffic, such as
+`{"domain_suffix":["example.com"]} => outbound`. It equals the `type` of that rule in
+`/rules`, as `rulePayload` equals its `payload`, which adds the inbound, its scope and
+the complete condition (up to 4 KiB). To stay short, `rule` keeps the first three
+values of a longer list and at most 256 bytes of the condition, so rules that differ
+only beyond that share a name.
+
 Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
 `clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and
 WebSocket. It defaults to false; changing it requires a restart.

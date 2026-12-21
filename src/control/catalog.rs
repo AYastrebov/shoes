@@ -74,6 +74,8 @@ pub fn chain_selection_key(chains: &[ResolvedClientChain]) -> Vec<Vec<(String, S
 
 #[derive(Debug, Clone)]
 pub struct RuleDescription {
+    /// Short name that tells rules apart in connection lists.
+    pub label: String,
     pub payload: String,
     pub proxy: String,
     pub context: Option<Arc<super::flows::FlowContext>>,
@@ -153,12 +155,40 @@ pub(crate) fn group_member_name(member: &ClientGroupMember) -> Option<String> {
     }
 }
 
-pub fn bounded(mut value: String) -> String {
-    if value.len() > 4096 {
-        value.truncate(value.floor_char_boundary(4093));
+pub fn bounded(value: String) -> String {
+    bounded_to(value, 4096)
+}
+
+fn bounded_to(mut value: String, limit: usize) -> String {
+    if value.len() > limit {
+        value.truncate(value.floor_char_boundary(limit - 3));
         value.push_str("...");
     }
     value
+}
+
+/// Every connection record carries its rule's label, so it stays short.
+pub(super) fn rule_label(condition: &str, proxy: &str) -> String {
+    format!(
+        "{} => {}",
+        bounded_to(condition.into(), 256),
+        bounded_to(proxy.into(), 128)
+    )
+}
+
+/// Keeps the first three values of each value list, but every nested condition.
+fn shorten_lists(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => {
+            if items.len() > 3 && !items.iter().any(serde_json::Value::is_object) {
+                items.truncate(3);
+                items.push("...".into());
+            }
+            items.iter_mut().for_each(shorten_lists);
+        }
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(shorten_lists),
+        _ => {}
+    }
 }
 
 fn rule_target(action: &RuleActionConfig) -> String {
@@ -368,9 +398,13 @@ impl CatalogDraft {
                 })?;
                 let payload =
                     bounded(serde_json::to_string(&diagnostic).map_err(io::Error::other)?);
+                let proxy = rule_target(&rule.action);
+                let mut condition = serde_json::to_value(&diagnostic).map_err(io::Error::other)?;
+                shorten_lists(&mut condition);
                 rule.criteria.description = Some(Arc::new(RuleDescription {
+                    label: rule_label(&condition.to_string(), &proxy),
                     payload,
-                    proxy: rule_target(&rule.action),
+                    proxy,
                     context: None,
                 }));
                 Ok(())

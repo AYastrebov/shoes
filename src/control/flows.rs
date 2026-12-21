@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use super::catalog::RuleDescription;
 use super::connection_notes::{ConnectionNotes, MAX_FLOWS, Note};
 use crate::address::{NetLocation, ResolvedLocation};
 
@@ -81,6 +82,7 @@ pub struct FlowEntry {
     pub start: String,
     pub metadata: FlowMetadata,
     pub chains: Vec<String>,
+    pub rule: String,
     pub rule_payload: String,
     pub counters: FlowCounters,
     pub cancel: CancellationToken,
@@ -95,7 +97,7 @@ pub struct ConnectionSnapshot {
     pub metadata: FlowMetadata,
     pub chains: Vec<String>,
     pub provider_chains: Vec<String>,
-    pub rule: &'static str,
+    pub rule: String,
     pub rule_payload: String,
     pub upload: u64,
     pub download: u64,
@@ -136,12 +138,30 @@ pub struct FlowGuard {
 }
 
 impl FlowContext {
+    #[cfg(test)]
     pub fn register(
         &self,
         network: &str,
         target: &ResolvedLocation,
         chains: Vec<String>,
         rule_payload: &str,
+        info: FlowInfo,
+    ) -> FlowGuard {
+        let rule = RuleDescription {
+            label: rule_payload.into(),
+            payload: rule_payload.into(),
+            proxy: "DIRECT".into(),
+            context: None,
+        };
+        self.register_rule(network, target, chains, &rule, info)
+    }
+
+    pub(crate) fn register_rule(
+        &self,
+        network: &str,
+        target: &ResolvedLocation,
+        chains: Vec<String>,
+        rule: &RuleDescription,
         info: FlowInfo,
     ) -> FlowGuard {
         let destination: &NetLocation = target.location();
@@ -192,7 +212,8 @@ impl FlowContext {
             } else {
                 chains
             },
-            rule_payload: format!("{} ({}): {}", self.inbound, self.scope, rule_payload),
+            rule: rule.label.clone(),
+            rule_payload: format!("{} ({}): {}", self.inbound, self.scope, rule.payload),
             counters: FlowCounters::default(),
             cancel: CancellationToken::new(),
             notes: info.notes,
@@ -274,7 +295,7 @@ impl FlowRegistry {
                     metadata: entry.metadata.clone(),
                     chains: entry.chains.clone(),
                     provider_chains: Vec::new(),
-                    rule: "Shoes",
+                    rule: entry.rule.clone(),
                     rule_payload: entry.rule_payload.clone(),
                     upload,
                     download,

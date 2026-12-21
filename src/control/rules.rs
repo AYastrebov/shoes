@@ -1,7 +1,7 @@
 use std::io;
 use std::sync::Arc;
 
-use super::catalog::RuleDescription;
+use super::catalog::{RuleDescription, rule_label};
 use super::flows::{FlowContext, FlowRegistry};
 use crate::config::client_visit::sorted_targets;
 use crate::config::{
@@ -29,16 +29,19 @@ impl Builder {
                 .description
                 .as_deref()
                 .cloned()
-                .unwrap_or_else(|| RuleDescription {
-                    payload: "match all".into(),
-                    proxy: if matches!(rule.action, crate::config::ResolvedRuleActionConfig::Block)
-                    {
-                        "REJECT"
-                    } else {
-                        "DIRECT"
+                .unwrap_or_else(|| {
+                    let proxy =
+                        if matches!(rule.action, crate::config::ResolvedRuleActionConfig::Block) {
+                            "REJECT"
+                        } else {
+                            "DIRECT"
+                        };
+                    RuleDescription {
+                        label: rule_label("match all", proxy),
+                        payload: "match all".into(),
+                        proxy: proxy.into(),
+                        context: None,
                     }
-                    .into(),
-                    context: None,
                 });
             if let Some(registry) = &self.registry {
                 description.context = Some(Arc::new(FlowContext {
@@ -51,7 +54,7 @@ impl Builder {
             }
             self.rules.push(serde_json::json!({
                 "index": self.rules.len(),
-                "type": "Shoes",
+                "type": description.label,
                 "payload": format!("{inbound} ({scope}): {}", description.payload),
                 "proxy": description.proxy,
                 "size": -1,
@@ -275,6 +278,7 @@ mod tests {
         for ((rule, projection), payload) in server.rules.iter().zip(&projected).zip(payloads) {
             let labeled_payload = format!("entry (root): {payload}");
             assert_eq!(projection["payload"], labeled_payload);
+            assert_eq!(projection["type"], format!("{payload} => DIRECT"));
             let description = rule.criteria.description.as_ref().unwrap();
             assert_eq!(description.payload, payload);
             let flow = description.context.as_ref().unwrap().register(
@@ -288,6 +292,52 @@ mod tests {
             );
             assert_eq!(flow.entry.rule_payload, labeled_payload);
         }
+    }
+
+    #[test]
+    fn rule_labels_shorten_value_lists_but_keep_every_condition() {
+        use serde_json::json;
+
+        let domains: Vec<_> = (0..500).map(|index| format!("d{index}.example")).collect();
+        let configs = serde_json::from_value(json!([
+            {"clash_api_address": "127.0.0.1:0", "secret": "test"},
+            {"address": "127.0.0.1:0", "protocol": {"type": "socks"}, "rules": [
+                {"conditions": {"all": [
+                    {"domain_suffix": domains},
+                    {"network": ["tcp"]},
+                    {"destination_port": [80, 443]},
+                    {"not": {"domain": ["a.example"]}}
+                ]}},
+                {"conditions": {"domain": ["b.example"]}, "action": "block"}
+            ]}
+        ]))
+        .unwrap();
+        let mut validated = crate::config::create_server_configs(configs).unwrap();
+        let rules = attach(&mut validated, 1, None).unwrap();
+        let label = rules[0]["type"].as_str().unwrap();
+        for part in [
+            "d0.example",
+            "d2.example",
+            "...",
+            "network",
+            "443",
+            "a.example",
+            " => DIRECT",
+        ] {
+            assert!(label.contains(part), "{part} missing from {label}");
+        }
+        assert!(!label.contains("d3.example"), "{label}");
+        assert!(
+            rules[0]["payload"]
+                .as_str()
+                .unwrap()
+                .contains("d100.example")
+        );
+        assert!(rules[1]["type"].as_str().unwrap().ends_with(" => REJECT"));
+
+        let long = rule_label(&"\u{fc}".repeat(500), &"p".repeat(500));
+        assert!(long.len() <= 256 + 128 + " => ".len());
+        assert_eq!(long.matches("...").count(), 2);
     }
 
     #[cfg(unix)]

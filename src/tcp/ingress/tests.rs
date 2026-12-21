@@ -69,6 +69,7 @@ fn notes_fixture(
         vec![],
     )])
     .with_description(Some(Arc::new(RuleDescription {
+        label: "all".into(),
         payload: "all".into(),
         proxy: "DIRECT".into(),
         context: Some(Arc::new(FlowContext {

@@ -454,6 +454,7 @@ async fn classified_udp_reaches_flow_metadata_and_notes() {
             let registry = Arc::new(FlowRegistry::new(true));
             let group = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone())
                 .with_description(Some(Arc::new(RuleDescription {
+                    label: "traffic".into(),
                     payload: "traffic".into(),
                     proxy: "DIRECT".into(),
                     context: Some(Arc::new(FlowContext {
@@ -729,6 +730,7 @@ async fn quic_server_name_and_label_reach_udp_rules() {
             let rule = |condition, destination: &NetLocation| {
                 let group = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone())
                     .with_description(Some(Arc::new(RuleDescription {
+                        label: "traffic".into(),
                         payload: "traffic".into(),
                         proxy: "DIRECT".into(),
                         context: Some(Arc::new(FlowContext {
@@ -807,6 +809,7 @@ async fn source_rules_route_udp_by_client_address() {
     let rule = |condition, destination: &NetLocation| {
         let group = crate::tcp::chain_builder::build_direct_chain_group(resolver.clone())
             .with_description(Some(Arc::new(RuleDescription {
+                label: "traffic".into(),
                 payload: "traffic".into(),
                 proxy: "DIRECT".into(),
                 context: Some(Arc::new(FlowContext {

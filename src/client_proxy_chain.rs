@@ -917,7 +917,7 @@ fn register_flow(
     if !path.contains(&description.proxy) {
         path.push(description.proxy.clone());
     }
-    context.register(network, target, path, &description.payload, info)
+    context.register_rule(network, target, path, description, info)
 }
 
 #[cfg(test)]
