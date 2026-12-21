@@ -192,9 +192,12 @@ impl FlowContext {
                         }
                     }),
                 destination_port: destination.port().to_string(),
+                // Clash clients name a connection by `host`; many never read `sniffHost`.
                 host: info
                     .restored_host
-                    .unwrap_or_else(|| hostname.unwrap_or("").to_owned()),
+                    .or_else(|| hostname.map(str::to_owned))
+                    .or_else(|| info.sniff_host.clone())
+                    .unwrap_or_default(),
                 sniff_host: info.sniff_host.unwrap_or_default(),
                 sniff_protocol: info.sniff_protocol.map_or("", |p| p.as_str()).into(),
                 remote_destination: destination.to_string(),
@@ -506,6 +509,48 @@ mod tests {
         assert_eq!(metadata.remote_destination, "override.example:8443");
         assert_eq!(metadata.dns_mode, "fake-ip");
     }
+    #[test]
+    fn sniffed_names_fill_host_only_without_a_requested_name() {
+        let context = FlowContext {
+            registry: Arc::new(FlowRegistry::default()),
+            generation: 1,
+            inbound: "tun".into(),
+            scope: "root".into(),
+            protocol: "Tun".into(),
+        };
+        for (target, sniffed, host, destination_ip) in [
+            (
+                "192.0.2.1:443",
+                Some("sniffed.example"),
+                "sniffed.example",
+                "192.0.2.1",
+            ),
+            ("192.0.2.1:443", None, "", "192.0.2.1"),
+            (
+                "requested.example:443",
+                Some("sniffed.example"),
+                "requested.example",
+                "",
+            ),
+        ] {
+            let guard = context.register(
+                "tcp",
+                &NetLocation::from_str(target, None).unwrap().into(),
+                vec!["DIRECT".into()],
+                "all",
+                FlowInfo {
+                    sniff_host: sniffed.map(Into::into),
+                    ..Default::default()
+                },
+            );
+            let metadata = &guard.entry.metadata;
+            assert_eq!(metadata.host, host);
+            assert_eq!(metadata.sniff_host, sniffed.unwrap_or_default());
+            assert_eq!(metadata.destination_ip, destination_ip);
+            assert_eq!(metadata.remote_destination, target);
+        }
+    }
+
     #[test]
     fn close_transfers_totals_and_cancel_all_does_not_block_new_flows() {
         let guard = test_guard();

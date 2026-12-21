@@ -223,6 +223,10 @@ the complete condition (up to 4 KiB). To stay short, `rule` keeps the first thre
 values of a longer list and at most 256 bytes of the condition, so rules that differ
 only beyond that share a name.
 
+`metadata.host` is the requested or fake-IP hostname. A connection made to a bare
+address shows its sniffed name there instead, when inspection found one; `sniffHost`
+always holds the sniffed name, and `destinationIP` the address.
+
 Optional `connection_notes: true` on a Clash API entry (`clash_api_address` or
 `clash_api_path`) adds setup notes to active `/connections` objects, over HTTP and
 WebSocket. It defaults to false; changing it requires a restart.
