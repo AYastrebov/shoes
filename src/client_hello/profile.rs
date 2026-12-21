@@ -35,6 +35,9 @@ pub(super) enum Body {
     /// rustls's shares, after a GREASE share in the first hello.
     KeyShares,
     GreaseEch(GreaseEch),
+    /// ALPS (`application_settings`) for `h2`, left out unless ALPN offers it. A
+    /// server that accepts it gets the client's settings, which Chrome leaves empty.
+    Alps,
 }
 
 /// An `encrypted_client_hello` extension with no key behind it, sent when the
@@ -101,9 +104,35 @@ impl ClientHelloShaper for &'static Profile {
         self.encode(hello, previous)
             .ok_or_else(|| Error::General("cannot read the TLS library's ClientHello".into()))
     }
+
+    fn client_encrypted_extensions(&self, server: &[u8]) -> Result<Option<Vec<u8>>, Error> {
+        self.answer(server)
+            .ok_or_else(|| Error::General("cannot read the server's EncryptedExtensions".into()))
+    }
 }
 
 impl Profile {
+    /// The extensions to answer the server's EncryptedExtensions with, if any. `None`
+    /// is a message that cannot be read.
+    fn answer(&self, server: &[u8]) -> Option<Option<Vec<u8>>> {
+        // Handshake header, then the list.
+        let (list, rest) = split_u16(server.get(4..)?)?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let accepted = extension_list(list)?;
+        let answer: Vec<u8> = self
+            .extensions
+            .iter()
+            .filter(|Extension(typ, body)| {
+                matches!(body, Body::Alps) && accepted.iter().any(|(t, _)| t == typ)
+            })
+            // Empty client settings.
+            .flat_map(|Extension(typ, _)| [typ.to_be_bytes(), [0, 0]].concat())
+            .collect();
+        Some((!answer.is_empty()).then_some(answer))
+    }
+
     /// `previous` is the first hello as sent, when answering a HelloRetryRequest.
     /// RFC 8446 section 4.1.2 then allows only the key shares and cookie to change,
     /// so GREASE values, GREASE ECH and the extension order are repeated.
@@ -128,6 +157,8 @@ impl Profile {
                     None => continue,
                 },
                 Body::Fixed(body) => body.to_vec(),
+                Body::Alps if own.offers_alpn(b"h2") => vec![0, 3, 2, b'h', b'2'],
+                Body::Alps => continue,
                 Body::Groups(groups) => with_u16_len(&u16s(grease.map(|g| g.group), groups)),
                 Body::SignatureSchemes(schemes) => {
                     with_u16_len(&u16s(grease.map(|g| g.signature_scheme), schemes))
@@ -253,23 +284,33 @@ impl<'a> Hello<'a> {
         let (prefix, rest) = hello.split_at_checked(39 + usize::from(*hello.get(38)?))?;
         let (cipher_suites, rest) = split_u16(rest)?;
         let (compression_methods, rest) = rest.split_at_checked(1 + usize::from(*rest.first()?))?;
-        let (mut list, rest) = split_u16(rest)?;
+        let (list, rest) = split_u16(rest)?;
         if !rest.is_empty() {
             return None;
-        }
-        let mut extensions = Vec::new();
-        while !list.is_empty() {
-            let (typ, rest) = list.split_first_chunk()?;
-            let (body, rest) = split_u16(rest)?;
-            extensions.push((u16::from_be_bytes(*typ), body));
-            list = rest;
         }
         Some(Self {
             prefix,
             cipher_suites,
             compression_methods,
-            extensions,
+            extensions: extension_list(list)?,
         })
+    }
+
+    fn offers_alpn(&self, protocol: &[u8]) -> bool {
+        let mut names = self
+            .extension(16)
+            .and_then(|body| body.get(2..))
+            .unwrap_or_default();
+        while let Some((&len, rest)) = names.split_first() {
+            let Some((name, rest)) = rest.split_at_checked(usize::from(len)) else {
+                break;
+            };
+            if name == protocol {
+                return true;
+            }
+            names = rest;
+        }
+        false
     }
 
     pub(super) fn extension(&self, typ: u16) -> Option<&'a [u8]> {
@@ -278,6 +319,17 @@ impl<'a> Hello<'a> {
             .find(|(t, _)| *t == typ)
             .map(|(_, body)| *body)
     }
+}
+
+fn extension_list(mut list: &[u8]) -> Option<Vec<(u16, &[u8])>> {
+    let mut extensions = Vec::new();
+    while !list.is_empty() {
+        let (typ, rest) = list.split_first_chunk()?;
+        let (body, rest) = split_u16(rest)?;
+        extensions.push((u16::from_be_bytes(*typ), body));
+        list = rest;
+    }
+    Some(extensions)
 }
 
 fn split_u16(data: &[u8]) -> Option<(&[u8], &[u8])> {

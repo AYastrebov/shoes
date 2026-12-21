@@ -345,6 +345,47 @@ fn a_second_hello_changes_only_the_key_shares_and_cookie() {
     }
 }
 
+/// A server's EncryptedExtensions message.
+fn encrypted_extensions(extensions: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (typ, body) in extensions {
+        list.extend(typ.to_be_bytes());
+        list.extend((body.len() as u16).to_be_bytes());
+        list.extend(*body);
+    }
+    let mut message = vec![8, 0, 0, list.len() as u8 + 2, 0, list.len() as u8];
+    message.extend(list);
+    message
+}
+
+#[test]
+fn only_chrome_answers_an_accepted_alps() {
+    let alpn = (16, &b"\0\x03\x02h2"[..]);
+    let alps = (17613, &b"settings"[..]);
+    for (profile, server, answer) in [
+        (
+            &chrome::PROFILE,
+            &[alpn, alps][..],
+            Some(vec![0x44, 0xcd, 0, 0]),
+        ),
+        (&chrome::PROFILE, &[alpn][..], None),
+        (&chrome::PROFILE, &[][..], None),
+        (&firefox::PROFILE, &[alpn, alps][..], None),
+    ] {
+        let message = encrypted_extensions(server);
+        assert_eq!(profile.client_encrypted_extensions(&message), Ok(answer));
+    }
+    let message = encrypted_extensions(&[alps]);
+    let profile = &chrome::PROFILE;
+    for len in [0, 4, 5, message.len() - 1] {
+        assert!(
+            profile
+                .client_encrypted_extensions(&message[..len])
+                .is_err()
+        );
+    }
+}
+
 #[test]
 fn a_truncated_hello_is_refused() {
     for profile in [&chrome::PROFILE, &firefox::PROFILE] {

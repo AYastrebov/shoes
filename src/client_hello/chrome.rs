@@ -46,8 +46,8 @@ pub(super) static PROFILE: Profile = Profile {
         Extension(43, Body::Versions(&[0x0304, 0x0303])),
         // compress_certificate: brotli
         Extension(27, Body::Fixed(&[2, 0, 2])),
-        // application_settings: h2
-        Extension(17613, Body::Fixed(&[0, 3, 2, b'h', b'2'])),
+        // application_settings, for h2
+        Extension(17613, Body::Alps),
         // trust_anchors
         Extension(51764, Body::Fixed(TRUST_ANCHORS)),
         // cookie, only in answer to a HelloRetryRequest that has one
