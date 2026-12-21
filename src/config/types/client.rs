@@ -313,6 +313,17 @@ where
     Ok((fields.password, fields.sni_hostname, fields.protocol))
 }
 
+/// serde ignores `deny_unknown_fields` on the unit variants of a tagged enum.
+fn deserialize_without_fields<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct NoFields {}
+    NoFields::deserialize(deserializer).map(|NoFields {}| ())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientRecord<P> {
     #[serde(skip)]
@@ -438,10 +449,11 @@ pub enum HttpVersion {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ClientProxyConfig>),
+    #[serde(deserialize_with = "deserialize_without_fields")]
     Direct,
     Wireguard(Box<super::wireguard::WireguardClientConfig>),
     #[serde(alias = "hy2")]
@@ -576,7 +588,7 @@ pub enum ClientProxyConfig {
     Websocket(WebsocketClientConfig),
     #[serde(alias = "splithttp")]
     Xhttp(Box<super::xhttp::XhttpClientConfig>),
-    #[serde(alias = "noop")]
+    #[serde(alias = "noop", deserialize_with = "deserialize_without_fields")]
     PortForward,
     /// AnyTLS outbound protocol
     Anytls {
@@ -703,6 +715,7 @@ pub struct TlsClientRecord<P> {
 pub type TlsClientConfig = TlsClientRecord<ClientProxyConfig>;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct WebsocketClientRecord<P> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matching_path: Option<String>,
@@ -941,6 +954,52 @@ protocol:
             err.contains("unknown field `wrong_field`"),
             "Error should mention unknown field: {err}"
         );
+    }
+
+    #[test]
+    fn every_client_protocol_rejects_unknown_fields() {
+        use serde_json::json;
+        let inner = json!({"type": "socks"});
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        for config in [
+            json!({"type": "sudoku_mask", "password": "x", "protocol": inner}),
+            json!({"type": "direct"}),
+            json!({"type": "wireguard"}),
+            json!({"type": "hysteria2", "password": "x"}),
+            json!({"type": "tuic", "uuid": "x", "password": "x"}),
+            json!({"type": "http"}),
+            json!({"type": "socks"}),
+            json!({"type": "shadowsocks", "cipher": "aes-128-gcm", "password": "x"}),
+            json!({"type": "snell", "cipher": "aes-128-gcm", "password": "x"}),
+            json!({"type": "vless", "user_id": "x"}),
+            json!({"type": "trojan", "password": "x"}),
+            json!({"type": "reality", "public_key": key, "protocol": inner}),
+            json!({"type": "shadowtls", "password": "x", "protocol": inner}),
+            json!({"type": "tls", "protocol": inner}),
+            json!({"type": "vmess", "cipher": "none", "user_id": "x"}),
+            json!({"type": "websocket", "protocol": inner}),
+            json!({"type": "xhttp", "protocol": inner}),
+            json!({"type": "portforward"}),
+            json!({"type": "anytls", "password": "x"}),
+            json!({"type": "naiveproxy", "username": "x", "password": "x"}),
+        ] {
+            // `client_helo` anywhere, and `client_hello` away from a TLS layer.
+            for field in ["client_helo", "client_hello"] {
+                let supported = matches!(config["type"].as_str(), Some("tls" | "reality"));
+                if field == "client_hello" && supported {
+                    continue;
+                }
+                let mut config = config.clone();
+                config[field] = "chrome".into();
+                let error = serde_json::from_value::<ClientProxyConfig>(config.clone())
+                    .expect_err(&config.to_string())
+                    .to_string();
+                assert!(
+                    error.contains(&format!("unknown field `{field}`")),
+                    "{config}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

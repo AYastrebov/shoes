@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Client protocols now reject unknown fields, as `type: tls` already did. A misspelled option, or one on the wrong layer such as `client_hello` on `type: websocket`, was silently ignored before and is now a configuration error. This affects `http`, `socks`, `vless`, `trojan`, `reality`, `websocket`, `anytls`, `naiveproxy`, `direct` and `portforward` clients.
 - Clash API delay tests of single nodes now wait for a free probe slot within their timeout. Testing more than 16 nodes at once used to fail the rest immediately with 503.
 - Clash API connections to a bare address now report the sniffed name in `metadata.host`, which was empty. `sniffHost` is unchanged.
 - Clash API connections now name the rule that matched: `rule`, previously always `Shoes`, holds the shortened condition and its target, and so does `type` in `/rules`. See [API behavior](https://shoes-rs.github.io/routing/clash-controller/#api-behavior).
