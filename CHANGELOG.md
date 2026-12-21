@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Clash API delay tests of single nodes now wait for a free probe slot within their timeout. Testing more than 16 nodes at once used to fail the rest immediately with 503.
 - Clash API connections to a bare address now report the sniffed name in `metadata.host`, which was empty. `sniffHost` is unchanged.
 - Clash API connections now name the rule that matched: `rule`, previously always `Shoes`, holds the shortened condition and its target, and so does `type` in `/rules`. See [API behavior](https://shoes-rs.github.io/routing/clash-controller/#api-behavior).
 - Added `client_hello` to ordinary TLS clients. `type: tls`, including the WebSocket, XHTTP and AnyTLS connections it carries, can send the ClientHello of desktop Chrome or Firefox; the default stays rustls's own hello. Browser profiles take ALPN from `alpn_protocols`, cannot be combined with `key_exchange_groups`, and do not resume sessions. See [TLS client settings](https://shoes-rs.github.io/protocols/tls/#clienthello).

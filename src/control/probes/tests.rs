@@ -193,6 +193,9 @@ async fn automatic_probes_use_declared_chains_not_callers_and_keep_group_setting
             )
         );
         assert_eq!(group.health("path"), "healthy");
+        let member = &crate::clash_api::dto::proxies(&generation)["proxies"]["path"];
+        assert_eq!(member["history"].as_array().unwrap().len(), 1);
+        assert!(member["history"][0]["delay"].as_u64().unwrap() > 0);
         assert_eq!(
             generation.catalog.selection.automatic.0["other"].health("path"),
             "unprobed"
@@ -2069,6 +2072,49 @@ async fn group_deadline_includes_members_waiting_for_capacity() {
     assert_eq!(resolver.0.load(std::sync::atomic::Ordering::Relaxed), 16);
     assert_eq!(generation.probes.history.lock().len(), 16);
     assert_eq!(service.runtime.probes.available_permits(), 16);
+}
+
+#[tokio::test(start_paused = true)]
+async fn single_probes_wait_for_capacity_within_their_deadline() {
+    let mut service = crate::control::runtime::ControlService::new(Default::default()).unwrap();
+    let resolver = Arc::new(PendingAnswers::default());
+    let generation = Arc::new(generation(catalog(), resolver.clone()));
+    publish_for_api_probes(&service.runtime, &generation).await;
+    let calls = || resolver.0.load(std::sync::atomic::Ordering::Relaxed);
+    let query = query();
+
+    let held = service.runtime.probes.acquire_many(16).await.unwrap();
+    let start = tokio::time::Instant::now();
+    let error = probe(&service.runtime, &generation, "DIRECT", &query)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(start.elapsed(), query.timeout);
+    assert_eq!(calls(), 0);
+
+    let start = tokio::time::Instant::now();
+    let mut waiting = Box::pin(probe(&service.runtime, &generation, "DIRECT", &query));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    tokio::time::advance(query.timeout / 2).await;
+    drop(held);
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(calls(), 1);
+    // Waiting shortened this attempt, so its expiry says nothing about the node.
+    assert_eq!(waiting.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(start.elapsed(), query.timeout);
+    assert!(generation.probes.history.lock().is_empty());
+
+    let held = service.runtime.probes.acquire_many(16).await.unwrap();
+    let mut waiting = Box::pin(probe(&service.runtime, &generation, "DIRECT", &query));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    service.runtime.begin_activation(&generation).await.unwrap();
+    assert_eq!(
+        waiting.await.unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    assert_eq!(calls(), 1);
+    drop(held);
+    service.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]

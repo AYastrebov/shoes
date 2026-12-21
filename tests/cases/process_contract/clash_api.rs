@@ -411,6 +411,71 @@ async fn url_test_routes_without_controller_and_can_be_removed_on_reload() {
 }
 
 #[tokio::test]
+async fn background_url_test_rounds_fill_member_history() {
+    let mut fixture = Fixture::new().await;
+    let group = fixture.outbound_mut();
+    group.as_object_mut().unwrap().remove("default");
+    group["type"] = json!("url-test");
+    group["url"] = json!("http://probe.invalid/");
+    group["interval"] = json!(1);
+    group["timeout"] = json!(500);
+    group["client_chains"][0]["chain"][0]["address"] = json!(available_address().to_string());
+    let mut process = fixture.start().await;
+    let proxies = timeout(Duration::from_secs(5), async {
+        loop {
+            let proxies =
+                api(fixture.api, "GET", "/proxies", Value::Null).await.1["proxies"].take();
+            if ["east", "west"]
+                .iter()
+                .all(|name| !proxies[name]["history"].as_array().unwrap().is_empty())
+            {
+                return proxies;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(proxies["east"]["history"][0]["delay"], 0);
+    assert!(proxies["west"]["history"][0]["delay"].as_u64().unwrap() > 0);
+    assert_eq!(proxies["outbound"]["now"], "west");
+    fixture.stop(&mut process).await;
+}
+
+#[tokio::test]
+async fn delay_tests_beyond_the_probe_limit_wait_instead_of_failing() {
+    let stalled = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let mut fixture = Fixture::new().await;
+    fixture.outbound_mut()["client_chains"][0]["chain"][0]["address"] = json!(format!(
+        "127.0.0.1:{}",
+        stalled.local_addr().unwrap().port()
+    ));
+    let mut process = fixture.start().await;
+    let delay = |name: &'static str, timeout: u32| {
+        let path =
+            format!("/proxies/{name}/delay?url=http%3A%2F%2F192.0.2.100%2F&timeout={timeout}");
+        async move { api(fixture.api, "GET", &path, Value::Null).await }
+    };
+    let slow = futures::future::join_all((0..16).map(|_| delay("east", 1000)));
+    let queued = async {
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            held.push(stalled.accept().await.unwrap());
+        }
+        delay("west", 5000).await
+    };
+    let (slow, (status, body)) =
+        timeout(Duration::from_secs(10), futures::future::join(slow, queued))
+            .await
+            .unwrap();
+    assert!(slow.iter().all(|(status, _)| *status == 504));
+    assert_eq!(status, 200, "{body}");
+    // The wait is not part of the measured delay.
+    assert!(body["delay"].as_u64().unwrap() < 500, "{body}");
+    fixture.stop(&mut process).await;
+}
+
+#[tokio::test]
 async fn failed_activation_restores_control_generation_and_selection() {
     let mut fixture = Fixture::new().await;
     let mut process = fixture.start().await;

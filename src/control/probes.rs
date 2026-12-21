@@ -294,18 +294,24 @@ pub async fn probe(
         ));
     }
     let epoch = runtime.with_probe_generation(generation.id, || runtime.probe_epoch())?;
-    let _permit = runtime
-        .probes
-        .try_acquire()
-        .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "probe limit reached"))?;
+    let deadline = tokio::time::Instant::now() + query.timeout;
+    // A dashboard may test every node at once; the ones over the limit wait their turn.
+    let (_permit, queued) = tokio::select! {
+        biased;
+        _ = epoch.cancelled() => return Err(generation_changed()),
+        _ = runtime.shutdown.cancelled() => {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "controller stopped"));
+        }
+        permit = acquire_probe(runtime, deadline) => permit?,
+    };
     probe_until(
         runtime,
         generation,
         name,
         query,
-        tokio::time::Instant::now() + query.timeout,
+        deadline,
         &epoch,
-        ProbeKind::Request { queued: false },
+        ProbeKind::Request { queued },
     )
     .await
 }

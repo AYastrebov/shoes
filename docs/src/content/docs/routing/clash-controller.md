@@ -161,12 +161,13 @@ a slow round is in flight. Activation/reload cancels old work and rejects obsole
 results; an interrupted round is immediately eligible when its generation resumes.
 New committed generations start with unprobed health.
 
-Manual API group probes retain a request-wide deadline, including queue time.
+API probes of a node or a group have a request-wide deadline, including queue time.
+A node probe that finds all 16 slots taken waits for one and returns 504 if none frees up.
 Expiry after queued admission is inconclusive and preserves prior health.
 API batches prioritize members with no full-budget API attempt, then the oldest
 such attempts; automatic rounds do not track or use these priorities.
 Long automatic rounds can keep capacity busy across multiple member timeouts,
-causing single-node API probes to report busy or API group probes to time out.
+causing API probes to time out.
 
 The controller reports `type: URLTest`, group TCP `now`, optional `udpNow`,
 `testUrl`, and selected-member `health` (`unprobed`, `healthy`, `dead`, or `stale`).
