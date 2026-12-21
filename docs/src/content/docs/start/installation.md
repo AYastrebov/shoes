@@ -37,6 +37,14 @@ is `target/release/shoes`. Unix WireGuard builds include MPL-2.0-covered GotaTun
 code; distributors must retain the repository's dependency notices and
 corresponding source information.
 
+For routers and other targets short on flash, build with
+`cargo build --profile release-small --locked`. The binary is
+`target/release-small/shoes`, about half the size of a release build: 14.4 MB
+against 29.0 MB for static aarch64 Linux. It used up to 10% more CPU for the
+same traffic in a TUN forwarding benchmark. This profile aborts on panic, so a
+panic ends the whole process instead of one task; run it under a supervisor
+that restarts it.
+
 Put the built executable on your `PATH`, or replace `shoes` in the following
 guides with `./target/release/shoes` when running from the repository root.
 

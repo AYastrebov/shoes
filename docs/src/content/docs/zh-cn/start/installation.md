@@ -27,6 +27,8 @@ cargo build --release --locked
 
 在内存受限的机器上设置 `CARGO_BUILD_JOBS=1`。生成的二进制文件位于 `target/release/shoes`。Unix 平台上的 WireGuard 构建包含受 MPL-2.0 许可约束的 GotaTun 代码；分发者必须保留仓库中的依赖声明和相应的源代码信息。
 
+对于路由器等闪存空间有限的目标，使用 `cargo build --profile release-small --locked` 构建。生成的二进制文件位于 `target/release-small/shoes`，体积约为 release 构建的一半：静态 aarch64 Linux 下为 14.4 MB，而 release 构建为 29.0 MB。在 TUN 转发基准测试中，处理相同流量时它多消耗至多 10% 的 CPU。该配置在 panic 时直接中止，因此一次 panic 会结束整个进程，而不只是单个任务；请在能够自动重启它的进程管理器下运行。
+
 将构建好的可执行文件放入 `PATH`。如果从仓库根目录运行，也可以在后续指南中使用 `./target/release/shoes` 代替 `shoes`。
 
 Android 原生库要求 API 级别 24 或更高版本。使用 `cargo ndk` 构建时指定 `-P 24`，并将集成该库的应用的 `minSdk` 设为 24 或更高。

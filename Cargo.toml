@@ -241,3 +241,15 @@ ndk-sys = "*"
 opt-level = 3
 lto = "fat"
 strip = true
+
+# Size-first build for routers and other targets short on flash.
+# A panic ends the process instead of one task, so run it under a supervisor.
+[profile.release-small]
+inherits = "release"
+opt-level = "s"
+codegen-units = 1
+panic = "abort"
+
+# Keep the C cryptography at full speed; it costs little space.
+[profile.release-small.package.aws-lc-sys]
+opt-level = 3
