@@ -539,3 +539,21 @@ async fn startup_keeps_configuration_changes_queued_during_initial_read() {
     process.signal(libc::SIGTERM);
     assert!(process.exit().await.success());
 }
+
+#[test]
+fn short_version_names_the_awgm_build() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_shoes"))
+        .arg("-V")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    let version = text.trim_end().strip_prefix("shoes ").unwrap();
+    let version = version
+        .split_once('+')
+        .map_or(version, |(version, _)| version);
+    let (upstream, build) = version.split_once("-awgm.").expect("X.Y.Z-awgm.N");
+    assert_eq!(upstream.split('.').count(), 3);
+    assert!(upstream.split('.').all(|part| part.parse::<u64>().is_ok()));
+    assert!(build.parse::<u64>().is_ok());
+}

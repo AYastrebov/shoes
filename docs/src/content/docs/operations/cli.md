@@ -50,6 +50,12 @@ commit. `.dirty` indicates staged or unstaged changes to tracked files at build
 time; untracked files are not counted. `+unknown` means no revision was available.
 All fields are embedded during compilation, not read from the current directory.
 
+Builds from the `awg-manager` branch use the package version `X.Y.Z-awgm.N`, where
+`X.Y.Z` is the upstream release they are based on, such as `shoes 0.3.8-awgm.1`.
+The Clash API `/version` endpoint reports it without the commit suffix. Semantic
+versioning orders this prerelease before `X.Y.Z`, so compare `N` separately when
+requiring a minimum build.
+
 The target identifies the architecture, operating system, and ABI, including
 `linux-musl` versus `linux-gnu`. It does not identify the runtime libc version.
 The compiler field reports the compiler actually used, not the minimum supported

@@ -1161,6 +1161,11 @@ async fn auth_errors_rules_providers_and_outbound_probes() {
     assert_eq!(status, 403);
     assert_eq!(headers["connection"], "close");
     assert!(headers.get("access-control-allow-origin").is_none());
+    let (status, version) = api(fixture.api, "GET", "/version", Value::Null).await;
+    assert_eq!(status, 200);
+    let version = version["version"].as_str().unwrap();
+    assert_eq!(version, concat!("shoes ", env!("CARGO_PKG_VERSION")));
+    assert!(version.contains("-awgm."), "{version}");
     assert_eq!(
         api(fixture.api, "POST", "/restart", Value::Null).await.0,
         501

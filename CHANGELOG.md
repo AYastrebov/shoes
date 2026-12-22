@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Builds from the `awg-manager` branch report their own version, `X.Y.Z-awgm.N`, currently `0.3.8-awgm.1`, in `shoes -V` and in the Clash API `/version` endpoint, so they can be told apart from upstream releases. Under semantic versioning this is a prerelease that sorts before `X.Y.Z`; compare `N` separately.
 - Static `hosts` accepts `0.0.0.0` and `::`, which block a name. DNS queries are answered with them, and shoes fails a connection that would need to dial one. They were rejected as configuration errors before. See [blocking a name](https://shoes-rs.github.io/dns/configuration/#blocking-a-name).
 - Added `type: fallback` client groups. New connections use the first member, in configuration order, whose latest check succeeded, and return to a better-ranked member once it passes again. The groups share the probes, `lazy` checks and API reporting of `url-test`, take `url`, `interval`, `timeout` and `lazy`, and keep using the last member when all are down. This is not the `health_check` syntax removed after v0.3.6, which is still rejected. See [fallback groups](https://shoes-rs.github.io/routing/clash-controller/#fallback-groups).
 - Client protocols now reject unknown fields, as `type: tls` already did. A misspelled option, or one on the wrong layer such as `client_hello` on `type: websocket`, was silently ignored before and is now a configuration error. This affects `http`, `socks`, `vless`, `trojan`, `reality`, `websocket`, `anytls`, `naiveproxy`, `direct` and `portforward` clients.
