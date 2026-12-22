@@ -189,3 +189,54 @@ async fn static_hosts_dns_reload_replaces_answers_and_rejects_invalid_candidates
         assert!(process.exit().await.success());
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn static_hosts_unspecified_address_blocks_without_dialing_or_fake_dns() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        // A connect to 0.0.0.0 would reach this listener on the local host.
+        let local = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let local_port = local.local_addr().unwrap().port();
+        let trap = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let dns_port = available_address().port();
+        let direct = available_address();
+        let by_address = available_address();
+        let target = format!("static.invalid:{local_port}");
+        let config = json!([
+            {"dns_group": "shared", "dns_servers": format!("udp://127.0.0.1:{}", trap.local_addr().unwrap().port()),
+             "fake_ip": true, "hosts": {"static.invalid": "0.0.0.0"}},
+            {"address": format!("0.0.0.0:{dns_port}"), "protocol": {"type": "socks", "udp_enabled": true},
+             "dns": {"servers": "shared"}},
+            {"address": format!("0.0.0.0:{}", direct.port()),
+             "protocol": {"type": "forward", "target": target}, "dns": {"servers": "shared"}},
+            {"address": format!("0.0.0.0:{}", by_address.port()),
+             "protocol": {"type": "forward", "target": target}, "dns": {"servers": "shared"},
+             "rules": [{"mask": "192.0.2.0/24", "action": "block"}, {"mask": "0.0.0.0/0", "action": "allow", "client_chain": {"protocol": {"type": "direct"}}}]}
+        ]);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let mut process = Process::start(&path, &["--no-reload"]);
+        process.wait_for("Servers ready").await;
+
+        let answer = query(dns_port, RecordType::A).await;
+        assert_eq!(answer.answers.len(), 1);
+        let RData::A(ip) = answer.answers[0].data else { panic!() };
+        assert_eq!(ip.0, std::net::Ipv4Addr::UNSPECIFIED);
+        // Fake DNS must not synthesize the family the mapping does not list.
+        assert!(query(dns_port, RecordType::AAAA).await.answers.is_empty());
+
+        // Both a plain route and one whose IP rules resolve the name refuse it.
+        for front in [direct, by_address] {
+            let mut stream = tokio::net::TcpStream::connect(front).await.unwrap();
+            let _ = stream.write_all(b"blocked").await;
+            tokio::select! {
+                result = stream.read_u8() => assert!(result.is_err()),
+                _ = local.accept() => panic!("blocked name reached the local host"),
+            }
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(200), local.accept()).await.is_err());
+        assert_eq!(trap.try_recv(&mut [0; 512]).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        process.signal(libc::SIGTERM);
+        assert!(process.exit().await.success());
+    }).await.unwrap();
+}

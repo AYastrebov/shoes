@@ -1,4 +1,5 @@
 use super::*;
+use crate::address::Address;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -45,8 +46,6 @@ fn hosts_validate_normalize_and_round_trip() {
         "example: bogus",
         "example: 123",
         "example: [192.0.2.1, invalid]",
-        "example: 0.0.0.0",
-        "example: '::'",
         "example: '::ffff:0.0.0.0'",
         "'*': 192.0.2.1",
         "'*.': 192.0.2.1",
@@ -73,6 +72,49 @@ fn hosts_validate_normalize_and_round_trip() {
             serde_yaml::from_str::<StaticHosts>(yaml).is_err(),
             "accepted {yaml}"
         );
+    }
+}
+
+#[tokio::test]
+async fn hosts_unspecified_addresses_are_answered_but_never_resolved() {
+    let table = Arc::new(hosts(concat!(
+        "blocked.test: 0.0.0.0\n",
+        "'*.both.test': ['0.0.0.0', '::']\n",
+        "mixed.test: [0.0.0.0, 192.0.2.1]",
+    )));
+    let resolver = HostsResolver::wrap(table, Arc::new(crate::resolver::NativeResolver::new()));
+    for name in ["blocked.test", "a.both.test"] {
+        let error = resolver
+            .resolve_location(&NetLocation::new(Address::Hostname(name.into()), 443))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable, "{name}");
+    }
+    let addresses = resolver
+        .resolve_location(&NetLocation::new(
+            Address::Hostname("mixed.test".into()),
+            443,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(addresses, ["192.0.2.1:443".parse().unwrap()]);
+
+    for (name, kind, expected) in [
+        ("blocked.test.", RecordType::A, vec!["0.0.0.0"]),
+        ("blocked.test.", RecordType::AAAA, vec![]),
+        ("a.both.test.", RecordType::A, vec!["0.0.0.0"]),
+        ("a.both.test.", RecordType::AAAA, vec!["::"]),
+        ("mixed.test.", RecordType::A, vec!["0.0.0.0", "192.0.2.1"]),
+    ] {
+        let mut request = Message::query();
+        request.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+        let reply = resolver.exchange(request.to_vec().unwrap()).await.unwrap();
+        let reply = Message::from_vec(&reply).unwrap();
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        let answers: Vec<_> = crate::dns::message::addresses(&reply)
+            .map(|ip| ip.to_string())
+            .collect();
+        assert_eq!(answers, expected, "{name} {kind}");
     }
 }
 

@@ -123,11 +123,32 @@ process or a particular outbound proxy.
 Each value accepts one IP or a nonempty IP list. Names are matched
 case-insensitively, with an optional trailing dot. Use ASCII names or punycode;
 aliases to other hostnames, empty lists, duplicate normalized names,
-and unspecified addresses (`0.0.0.0`, `::`) are rejected. Duplicate IPs are removed
+and IPv4-mapped `::ffff:0.0.0.0` are rejected. Duplicate IPs are removed
 without changing their order. Addresses inside active or retained Fake DNS ranges
 or protected TUN endpoints are also rejected.
 TUN endpoints are protected when `dns_hijack` or `auto_route` is enabled, even
 without Fake DNS; `check` and `--dry-run` reject these collisions too.
+
+### Blocking a name
+
+The unspecified addresses `0.0.0.0` and `::` block a name:
+
+```yaml
+hosts:
+  ads.example.com: ['0.0.0.0', '::']
+```
+
+DNS queries are answered with exactly these addresses, and Fake DNS allocates
+nothing for the name. List both to answer both families: with `0.0.0.0` alone an
+AAAA query gets an empty answer.
+
+Shoes never connects to an unspecified address from `hosts`, which Linux would
+deliver to the local host. A connection that needs the name resolved locally fails,
+including one reached by an IP-dependent routing rule. Rules that match the name
+decide first, so a name sent to a remote proxy without local resolution is still
+resolved by that proxy. Unspecified entries in a list with other addresses are
+skipped when connecting. HTTPS/SVCB queries are not answered from `hosts`; an
+upstream record can carry address hints unless [Fake DNS](/dns/fake/) suppresses it.
 
 A name may contain one `*` in any label but the last; quote such keys in YAML:
 

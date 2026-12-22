@@ -44,9 +44,11 @@ impl<'de> Deserialize<'de> for StaticHosts {
                     })?;
                     let mut ips = Vec::new();
                     for ip in addresses.into_vec() {
-                        if ip.to_canonical().is_unspecified() {
+                        // `0.0.0.0` and `::` are answers that block a name; the mapped
+                        // form is neither, so it stays a mistake.
+                        if !ip.is_unspecified() && ip.to_canonical().is_unspecified() {
                             return Err(M::Error::custom(format!(
-                                "unspecified hosts address for {name}: {ip}"
+                                "IPv4-mapped unspecified hosts address for {name}: {ip}"
                             )));
                         }
                         if !ips.contains(&ip) {
@@ -213,11 +215,25 @@ impl Resolver for HostsResolver {
             .hostname()
             .and_then(|name| self.hosts.lookup(name))
         {
-            let addresses = addresses
+            // An unspecified address is only a DNS answer. Linux connects it to the
+            // local host, so it must never reach a dialer.
+            let addresses: Vec<_> = addresses
                 .iter()
+                .filter(|ip| !ip.is_unspecified())
                 .map(|ip| SocketAddr::new(*ip, location.port()))
                 .collect();
-            return Box::pin(async move { Ok(addresses) });
+            let result = if addresses.is_empty() {
+                Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!(
+                        "static hosts maps {} to an unspecified address",
+                        location.address()
+                    ),
+                ))
+            } else {
+                Ok(addresses)
+            };
+            return Box::pin(async move { result });
         }
         self.inner.resolve_location(location)
     }

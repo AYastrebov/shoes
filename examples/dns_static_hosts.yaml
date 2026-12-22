@@ -4,6 +4,8 @@
     ga-bp1v2ogcl3ajd13hmjzrn.aliyunga0018.com:
       - 47.238.137.75
       - 47.238.193.242
+    # Unspecified addresses block a name: DNS answers them, shoes never dials them.
+    ads.example.com: ['0.0.0.0', '::']
   dns_servers: https://1.1.1.1/dns-query
 
 - address: "0.0.0.0:1080"
