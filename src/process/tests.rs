@@ -229,9 +229,15 @@ async fn reconnect_loop_defers_offline_reload_and_accepts_repairs_after_failed_s
         let (events, receiver) = mpsc::channel(1);
         let (ack, mut reconciled) = mpsc::channel(1);
         let network = crate::desktop::NetworkSession::with_test_events(receiver, ack);
+        let mut ready = None;
         let process = crate::desktop::TEST_NETWORK.scope(
             std::cell::RefCell::new(Some(network)),
-            Box::pin(run(vec![path.to_string_lossy().into_owned()], false, true)),
+            Box::pin(run(
+                vec![path.to_string_lossy().into_owned()],
+                false,
+                true,
+                &mut ready,
+            )),
         );
         tokio::pin!(process);
         let fixture = async {
@@ -376,9 +382,10 @@ async fn reconnect_respects_dns_deadlines_and_remains_shutdown_cancellable() {
             let (events, receiver) = mpsc::channel(1);
             let (ack, _reconciled) = mpsc::channel(1);
             let network = crate::desktop::NetworkSession::with_test_events(receiver, ack);
+            let mut ready = None;
             let process = crate::desktop::TEST_NETWORK.scope(
                 std::cell::RefCell::new(Some(network)),
-                Box::pin(run(vec![path.to_string_lossy().into_owned()], false, true)),
+                Box::pin(run(vec![path.to_string_lossy().into_owned()], false, true, &mut ready)),
             );
             tokio::pin!(process);
             let fixture = async {
@@ -755,6 +762,7 @@ async fn repair_reload_restores_runtime_and_checks_underlay_before_publication()
         let mut shutdown = ShutdownSignals::new().unwrap();
         let mut reload = ReloadSignal::new().unwrap();
         {
+            let mut ready = None;
             let process = crate::desktop::TEST_NETWORK.scope(
                 std::cell::RefCell::new(Some(session)),
                 Box::pin(run_inner(
@@ -765,6 +773,7 @@ async fn repair_reload_restores_runtime_and_checks_underlay_before_publication()
                     &mut network,
                     &mut shutdown,
                     &mut reload,
+                    &mut ready,
                 )),
             );
             tokio::pin!(process);

@@ -5,12 +5,31 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::runtime::Builder;
 
+use crate::ready::ReadyPipe;
 use crate::reality::generate_keypair;
 use crate::shadowsocks::ShadowsocksCipher;
 use crate::thread_util::set_num_threads;
 use crate::{logging, process, uuid_util};
 
 mod tendns_generator;
+
+/// Positional commands, which start no servers.
+const COMMANDS: [&str; 7] = [
+    "cleanup-tun",
+    "generate-reality-keypair",
+    "generate-reality-mldsa65-keypair",
+    "generate-shadowsocks-2022-password",
+    "generate-tendns-txt",
+    "generate-vless-encryption",
+    "generate-vless-user-id",
+];
+
+fn refuse_ready_fd(reason: impl std::fmt::Display) -> i32 {
+    eprintln!("shoes: --ready-fd {reason}");
+    1
+}
+
+const NOT_STARTING: &str = "only applies to starting servers, before the configuration files";
 
 fn print_usage_and_exit(arg0: String) -> ! {
     eprintln!("{arg0} [OPTIONS] <config.yaml> [config.yaml...]");
@@ -24,6 +43,10 @@ fn print_usage_and_exit(arg0: String) -> ! {
         "    -d, --dry-run        Validate config and certificates without starting listeners"
     );
     eprintln!("    --no-reload          Disable automatic config reloading on file changes");
+    #[cfg(unix)]
+    eprintln!(
+        "    --ready-fd FD        Write \"1\" to this descriptor and close it once the servers serve"
+    );
     eprintln!(
         "    global_settings.reload_grace_secs sets the TCP reload drain deadline (default: 300)"
     );
@@ -98,6 +121,8 @@ fn run() -> i32 {
     let mut dry_run = false;
     let mut no_reload = false;
     let mut log_files: Vec<String> = Vec::new();
+    // Closed without a byte on every return that did not report readiness.
+    let mut ready: Option<ReadyPipe> = None;
 
     while !args.is_empty() && args[0].starts_with("-") {
         match args.remove(0).as_str() {
@@ -123,6 +148,24 @@ fn run() -> i32 {
             }
             "--dry-run" | "-d" => dry_run = true,
             "--no-reload" => no_reload = true,
+            // Claimed here, before anything opens a file.
+            "--ready-fd" => {
+                if ready.is_some() {
+                    return refuse_ready_fd("may be given only once");
+                }
+                let value = if args.is_empty() {
+                    String::new()
+                } else {
+                    args.remove(0)
+                };
+                match ReadyPipe::claim(&value) {
+                    Ok(pipe) => ready = Some(pipe),
+                    Err(error) => return refuse_ready_fd(error),
+                }
+            }
+            "-V" | "--version" if ready.is_some() || args.iter().any(|arg| arg == "--ready-fd") => {
+                return refuse_ready_fd(NOT_STARTING);
+            }
             "-V" => {
                 println!("shoes {}", env!("SHOES_VERSION"));
                 return 0;
@@ -138,6 +181,12 @@ fn run() -> i32 {
                 print_usage_and_exit(arg0);
             }
         }
+    }
+
+    if args.iter().any(|arg| arg == "--ready-fd")
+        || (ready.is_some() && (dry_run || args.iter().any(|arg| COMMANDS.contains(&arg.as_str()))))
+    {
+        return refuse_ready_fd(NOT_STARTING);
     }
 
     let directives = logging::resolve_directives();
@@ -340,7 +389,7 @@ fn run() -> i32 {
         if !dry_run && args.len() == 1 && args[0] == "cleanup-tun" {
             return crate::desktop::cleanup().await;
         }
-        process::run(args, dry_run, no_reload).await
+        process::run(args, dry_run, no_reload, &mut ready).await
     });
     let code = match result {
         Ok(()) => 0,

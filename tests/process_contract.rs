@@ -38,6 +38,10 @@ mod rule_sets;
 mod remote_rules;
 
 #[cfg(unix)]
+#[path = "cases/process_contract/ready_fd.rs"]
+mod ready_fd;
+
+#[cfg(unix)]
 #[path = "cases/process_contract/clash_api.rs"]
 mod clash_api;
 

@@ -11,6 +11,7 @@ OPTIONS:
   -l, --log-file PATH  Log to a file; repeatable ("-" means stderr)
   -d, --dry-run        Validate config and certificates without starting listeners
   --no-reload          Disable automatic reloads on file changes
+  --ready-fd FD        Report on this descriptor once the servers serve (Unix)
   -V                   Print the short version
   --version            Print version, target, and compiler
 
@@ -33,6 +34,28 @@ SIGHUP reloads configuration even with `--no-reload`; SIGINT/SIGTERM stop
 listeners without waiting for the TCP reload drain.
 
 `check` and `--dry-run` exit with status 0 for valid configuration and 1 for errors. They do not open listeners, create a file watcher, or perform DNS bootstrap networking. A [remote rule source](/routing/remote-sources/) without a cached copy is accepted on its declaration, and the output says that its content was not checked. Runtime failures such as unavailable bind addresses remain possible after a successful check.
+
+### Readiness Notification
+
+`--ready-fd FD` lets a parent process wait for startup without reading the
+output. The parent creates a pipe and passes its write end to shoes as
+descriptor `FD`, 3 or higher:
+
+- Once the first start serves, that is with the listeners, the TUN devices and
+  the controller up, shoes writes the single byte `1` and closes the descriptor.
+  This happens where it prints `Servers ready`, which is still printed.
+- If the start fails, including by a panic or a forced exit, the pipe is closed
+  without the byte. A start that is stopped by a signal is the same.
+- It happens at most once per process. Reloads write nothing.
+
+The parent has to close its own copy of the write end, or it never sees the pipe
+close. shoes does not pass the descriptor on to the processes it starts.
+
+shoes exits with status 1 and `shoes: --ready-fd …` if the value is not an open,
+writable descriptor, if the option is given twice, or if it is combined with
+`check`, `--dry-run`, `-V`, `--version` or a generator or maintenance command.
+It must come before the configuration files. On platforms other than Unix the
+option is always refused.
 
 ### Build Information
 

@@ -494,6 +494,7 @@ fn managed_kernel_capture_and_cleanup() -> io::Result<()> {
                 vec![config.to_string_lossy().into_owned()],
                 false,
                 true,
+                &mut None,
             ));
     }
     if std::env::var_os("SHOES_RESOLVED_FOREIGN").is_some() {

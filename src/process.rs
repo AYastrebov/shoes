@@ -12,6 +12,7 @@ use crate::config::{self, BindLocation, Config, ValidatedConfigs};
 use crate::control::reload::{ReloadError, ReloadStage, ReloadStatus};
 use crate::dns::{self, DnsRegistry};
 use crate::option_util::OneOrSome;
+use crate::ready::ReadyPipe;
 use crate::resources;
 use crate::tcp::tcp_server::TcpListeners;
 
@@ -925,7 +926,12 @@ impl ReloadSignal {
     }
 }
 
-pub async fn run(paths: Vec<String>, dry_run: bool, no_reload: bool) -> io::Result<()> {
+pub(crate) async fn run(
+    paths: Vec<String>,
+    dry_run: bool,
+    no_reload: bool,
+    ready: &mut Option<ReadyPipe>,
+) -> io::Result<()> {
     if dry_run {
         let configs = config::load_config_files(&paths).await?;
         let validated = validate_configs(&paths, configs, &mut |_, _, _| {}).await?;
@@ -948,6 +954,7 @@ pub async fn run(paths: Vec<String>, dry_run: bool, no_reload: bool) -> io::Resu
         &mut network,
         &mut shutdown,
         &mut reload,
+        ready,
     )
     .await;
     let cleanup = network.close().await;
@@ -967,6 +974,7 @@ pub async fn run(paths: Vec<String>, dry_run: bool, no_reload: bool) -> io::Resu
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inner(
     paths: Vec<String>,
     no_reload: bool,
@@ -975,6 +983,7 @@ async fn run_inner(
     network: &mut crate::desktop::NetworkSession,
     shutdown: &mut ShutdownSignals,
     reload: &mut ReloadSignal,
+    ready: &mut Option<ReadyPipe>,
 ) -> io::Result<()> {
     let (change_tx, mut changes) = mpsc::channel(1);
     let mut watches = ConfigWatches::new(&paths, change_tx, no_reload)?;
@@ -1047,6 +1056,9 @@ async fn run_inner(
         )));
     }
     println!("Servers ready");
+    if let Some(pipe) = ready.take() {
+        pipe.signal();
+    }
     let mut reconnecting = false;
     let mut pending_reload = false;
     let mut force_network_reset = false;

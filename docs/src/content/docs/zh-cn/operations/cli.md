@@ -11,6 +11,7 @@ OPTIONS:
   -l, --log-file PATH  Log to a file; repeatable ("-" means stderr)
   -d, --dry-run        Validate config and certificates without starting listeners
   --no-reload          Disable automatic reloads on file changes
+  --ready-fd FD        Report on this descriptor once the servers serve (Unix)
   -V                   Print the short version
   --version            Print version, target, and compiler
 
@@ -29,6 +30,18 @@ COMMANDS:
 `generate-vless-encryption` 接受重复的 `--auth x25519|mlkem768`、`--mode native|xorpub|random`、`--rtt 0rtt|1rtt` 和 `--lifetime 600s|N-Ms|0s`。请参阅[VLESS 加密](/zh-cn/protocols/vless-encryption/)。即使使用 `--no-reload`，SIGHUP 也会重新加载配置； SIGINT/SIGTERM 停止监听器，无需等待 TCP 重新加载耗尽。
 
 `check` 和 `--dry-run` 退出，状态 0 表示配置有效，状态 1 表示错误。它们不打开监听器、创建文件观察器或执行 DNS 引导程序网络。没有缓存副本的[远程规则源](/zh-cn/routing/remote-sources/)按其声明被接受，输出会说明其内容未经检查。成功检查后，仍然可能出现运行时故障，例如不可用的绑定地址。
+
+### 就绪通知
+
+`--ready-fd FD` 让父进程无需读取输出即可等待启动完成。父进程创建一个管道，并把写端作为描述符 `FD`（3 或更大）传给 shoes：
+
+- 首次启动开始提供服务后，即监听器、TUN 设备和控制器都已就绪时，shoes 写入单个字节 `1` 并关闭该描述符。时机与打印 `Servers ready` 相同，该行照常打印。
+- 如果启动失败（包括 panic 或强制退出），管道在没有写入该字节的情况下关闭。启动被信号中止时也一样。
+- 每个进程至多发生一次。重新加载不写入任何内容。
+
+父进程必须关闭自己持有的写端副本，否则永远看不到管道关闭。shoes 不会把该描述符传给它启动的进程。
+
+如果取值不是已打开且可写的描述符、该选项出现两次，或与 `check`、`--dry-run`、`-V`、`--version`、生成器命令或维护命令组合使用，shoes 打印 `shoes: --ready-fd …` 并以状态 1 退出。该选项必须位于配置文件之前。在非 Unix 平台上该选项一律被拒绝。
 
 ### 构建信息
 

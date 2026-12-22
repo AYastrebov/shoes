@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `--ready-fd FD` reports startup to a parent process: once the first start serves, shoes writes the byte `1` to this inherited pipe and closes it; a failed start closes it without the byte. Unix only. See [readiness notification](https://shoes-rs.github.io/operations/cli/#readiness-notification).
 - `global_settings.dns_https_records: suppress` answers every HTTPS and SVCB query that shoes handles with an empty successful response, for all names, without asking upstream. It overrides `fake_ip.https_records`. The default, `forward`, keeps the previous behavior. See [suppressing HTTPS and SVCB](https://shoes-rs.github.io/dns/configuration/#suppressing-https-and-svcb).
 - `type: fallback` client groups accept `close_on_failure: true`. When the group leaves a member because its check failed, it closes the TCP connections and UDP flows that use that member through this group. Returning to a recovered member closes nothing, and the default keeps connections open. See [closing connections of a failed member](https://shoes-rs.github.io/routing/clash-controller/#closing-connections-of-a-failed-member).
 - `check` and `--dry-run` now accept remote rule sets that have no cached copy, including all memory-only ones, instead of failing. They validate what the declaration allows, including the startup download restrictions, and print that the content was not checked. Start and reload are unchanged. See [remote rule sources](https://shoes-rs.github.io/routing/remote-sources/).
