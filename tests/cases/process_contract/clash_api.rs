@@ -586,6 +586,178 @@ async fn failed_activation_restores_control_generation_and_selection() {
 }
 
 #[tokio::test]
+async fn configs_report_which_files_a_reload_applied_or_refused() {
+    fn sha256(path: &std::path::Path) -> Value {
+        let digest =
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &std::fs::read(path).unwrap());
+        let hex: String = digest
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        json!([hex])
+    }
+    async fn status(address: SocketAddr, attempts: u64) -> Value {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let (code, configs) = api(address, "GET", "/configs", Value::Null).await;
+                assert_eq!(code, 200);
+                if configs["shoesReload"]["attempts"] == attempts {
+                    return configs["shoesReload"].clone();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let mut fixture = Fixture::new().await;
+    let mut process = fixture.start().await;
+    let path = fixture.directory.path().join("config.yaml");
+    let live = fixture.config.clone();
+
+    let initial = status(fixture.api, 0).await;
+    assert_eq!(initial["configSha256"], sha256(&path));
+    assert_eq!(initial["last"], Value::Null);
+
+    fixture.outbound_mut()["default"] = json!("west");
+    fixture.write();
+    process.signal(libc::SIGHUP);
+    let applied = status(fixture.api, 1).await;
+    let accepted = sha256(&path);
+    assert!(applied["generation"].as_u64() > initial["generation"].as_u64());
+    assert_eq!(applied["configSha256"], accepted);
+    assert_eq!(
+        applied["last"],
+        json!({"applied":true,"configSha256":accepted,"error":null})
+    );
+
+    // Every refusal keeps the accepted files and reports no message text.
+    let mut attempts = 1;
+    let mut refused = async |process: &mut Process, stage: &str, kind: &str, sha: Value| {
+        process.signal(libc::SIGHUP);
+        attempts += 1;
+        let report = status(fixture.api, attempts).await;
+        assert_eq!(report["generation"], applied["generation"], "{stage}");
+        assert_eq!(report["configSha256"], accepted, "{stage}");
+        assert_eq!(
+            report["last"],
+            json!({"applied":false,"configSha256":sha,"error":{"stage":stage,"kind":kind}})
+        );
+    };
+
+    std::fs::write(
+        &path,
+        "- address: LEAKED-SECRET\n  protocol: LEAKED-SECRET\n",
+    )
+    .unwrap();
+    refused(&mut process, "parse", "invalid_input", sha256(&path)).await;
+
+    let mut changed = live.clone();
+    changed[0]["secret"] = json!("LEAKED-SECRET");
+    std::fs::write(&path, serde_yaml::to_string(&changed).unwrap()).unwrap();
+    refused(&mut process, "prepare", "invalid_input", sha256(&path)).await;
+
+    let mut broken = live.clone();
+    broken.as_array_mut().unwrap().push(json!({
+        "path":fixture.directory.path().join("missing/listener.sock"), "protocol":{"type":"socks"}
+    }));
+    std::fs::write(&path, serde_yaml::to_string(&broken).unwrap()).unwrap();
+    refused(&mut process, "activate", "not_found", sha256(&path)).await;
+
+    std::fs::remove_file(&path).unwrap();
+    refused(&mut process, "read", "invalid_input", Value::Null).await;
+
+    fixture.config = live;
+    fixture.write();
+    process.signal(libc::SIGHUP);
+    let repaired = status(fixture.api, 6).await;
+    assert_eq!(repaired["configSha256"], sha256(&path));
+    assert_eq!(repaired["last"]["applied"], true);
+    fixture.stop(&mut process).await;
+}
+
+#[tokio::test]
+async fn reload_status_is_stored_before_the_refusal_is_printed() {
+    use std::io::{BufRead, Read};
+    use std::process::{Command, Stdio};
+    const MARKER: &[u8] = b"current servers retained: ";
+    const PADDING: usize = 1 << 20;
+
+    let mut fixture = Fixture::new().await;
+    fixture.write();
+    drop(fixture.reservations.take());
+    let path = fixture.directory.path().join("config.yaml");
+    // Two workers: the reload loop blocks on stderr while the controller serves.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shoes"))
+        .args(["-t", "2", "--no-reload"])
+        .arg(&path)
+        .env("RUST_LOG", "error")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let mut process = Process {
+        child,
+        lines: tokio::sync::mpsc::unbounded_channel().1,
+    };
+    let ready = tokio::task::spawn_blocking(move || {
+        let mut lines = std::io::BufReader::new(stdout).lines();
+        lines.any(|line| line.unwrap() == "Servers ready")
+    });
+    assert!(
+        timeout(Duration::from_secs(8), ready)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+
+    // The error quotes this name, so the line cannot fit in the pipe and the
+    // process stays inside the print until the rest is read.
+    let rules = fixture.config.as_array_mut().unwrap().last_mut().unwrap();
+    rules["rules"][0]["client_chain"] = json!("x".repeat(PADDING));
+    fixture.write();
+    process.signal(libc::SIGHUP);
+    let announced = tokio::task::spawn_blocking(move || {
+        let (mut seen, mut byte) = (Vec::new(), [0]);
+        while !seen.ends_with(MARKER) {
+            stderr.read_exact(&mut byte).unwrap();
+            seen.push(byte[0]);
+        }
+        stderr
+    });
+    let stderr = timeout(Duration::from_secs(8), announced)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (status, configs) = api(fixture.api, "GET", "/configs", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(configs["shoesReload"]["attempts"], 1);
+    assert_eq!(configs["shoesReload"]["last"]["applied"], false);
+
+    let rest = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        std::io::BufReader::new(stderr)
+            .read_line(&mut line)
+            .unwrap();
+        line.len()
+    });
+    let length = timeout(Duration::from_secs(8), rest)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        length > PADDING,
+        "the line must not fit in a pipe: {length}"
+    );
+    fixture.stop(&mut process).await;
+}
+
+#[tokio::test]
 async fn selectors_change_real_traffic_and_restore_after_restart() {
     let mut fixture = Fixture::new().await;
     let mut process = fixture.start().await;

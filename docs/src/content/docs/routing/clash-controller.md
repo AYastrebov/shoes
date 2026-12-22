@@ -252,6 +252,70 @@ atomic replacement can leave an unacknowledged choice on disk; logs report this
 durability uncertainty. Saved entries for removed groups are retained. Both reads
 and writes are limited to 1 MiB; remove obsolete entries only while shoes is stopped.
 
+## Reload status
+
+`GET /configs` has a shoes-specific `shoesReload` object. It tells a program that
+rewrites the configuration and sends SIGHUP whether those exact files took effect.
+It uses the same authentication as the other endpoints.
+
+```json
+{
+  "generation": 1,
+  "configSha256": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"],
+  "attempts": 1,
+  "last": {
+    "applied": false,
+    "configSha256": ["60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"],
+    "error": {"stage": "prepare", "kind": "invalid_input"}
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `generation` | Number of the accepted configuration, as in the `shoesGeneration` of connections. It grows with each accepted reload but can skip numbers. |
+| `configSha256` | SHA-256 of each command-line configuration file of that generation, in order, as `sha256sum` prints it. Referenced files such as certificates and rule lists are not included. |
+| `attempts` | Reload attempts finished since the process started, accepted or refused. |
+| `last` | The latest finished attempt, or `null` before the first. |
+| `last.applied` | `false` when the attempt was refused. |
+| `last.configSha256` | What that attempt read, or `null` when the files could not be read. |
+| `last.error` | `null`, or where the attempt stopped and the kind of failure. |
+
+`stage` is `read`, `parse`, `prepare` (validation and setup while the old
+configuration still serves) or `activate` (the new one failed to start and the old
+one was restored). `kind` is `invalid_input`, `invalid_data`, `not_found`,
+`permission_denied`, `already_exists`, `address_in_use`,
+`address_not_available`, `timed_out`, `unsupported` or `other`. Error messages can
+quote configuration values, so only the log has them.
+
+shoes stores the status before it prints the line that ends an attempt, so a
+program that reads shoes' output does not need to poll. It sends SIGHUP, waits for
+one of these lines, then reads `GET /configs` once:
+
+| Line | Output | Meaning |
+| --- | --- | --- |
+| `Servers ready` | stdout | Applied. |
+| `Reload rejected; current servers retained: <error>` | stderr | Refused before the running servers were touched. |
+| `Reload rejected; previous servers restored: <error>` | stderr | The new servers failed to start and the old ones were restored. |
+| `Reload rejected; workers unavailable, recovery continues: <error>` | stderr | Refused during network recovery. |
+| `Reload rejected; recovery will retry previous configuration: <error>` | stderr | The new servers failed to start during network recovery. |
+| `Reload deferred until network recovery: <error>` | stderr | Not finished: `attempts` has not grown. The same reload runs again and ends with one of the lines above. |
+
+The line says that an attempt ended, not which files it read, so compare hashes.
+Either `configSha256` holds the file's hash (applied) or `last.configSha256` does
+with `applied: false` (refused). Another hash is an attempt that read an older
+file: wait for the next line. Signals arriving during a reload are merged into one
+following attempt, so a file replaced before it was read is never reported; wait
+only for the newest one. A SIGHUP for unchanged files is a new attempt like any
+other.
+
+The status changes only when an attempt is over, so it never names a candidate that
+can still be rolled back; `/proxies` can show one briefly during activation.
+Automatic reloads, from file changes or rule updates, count too. A reload deferred
+by [network recovery](/config/tun/#managed-linux-desktop-capture) is counted when it
+completes. A process that exits, for example after a failed rollback, reports
+nothing.
+
 ## API behavior
 
 Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,

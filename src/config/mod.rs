@@ -87,7 +87,14 @@ pub async fn load_configs(args: &[String]) -> std::io::Result<Vec<Config>> {
 }
 
 pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Config>> {
-    let mut all_configs = vec![];
+    let contents = read_config_files(args).await?;
+    parse_config_files(args, contents).await
+}
+
+/// Reads the files apart from parsing them, so a reload can identify exactly the
+/// bytes it accepted or refused.
+pub(crate) async fn read_config_files(args: &[String]) -> std::io::Result<Vec<Vec<u8>>> {
+    let mut contents = vec![];
     for config_filename in args {
         let config_bytes = match tokio::fs::read(config_filename).await {
             Ok(b) => b,
@@ -98,7 +105,17 @@ pub(crate) async fn load_config_files(args: &[String]) -> std::io::Result<Vec<Co
                 ));
             }
         };
+        contents.push(config_bytes);
+    }
+    Ok(contents)
+}
 
+pub(crate) async fn parse_config_files(
+    args: &[String],
+    contents: Vec<Vec<u8>>,
+) -> std::io::Result<Vec<Config>> {
+    let mut all_configs = vec![];
+    for (config_filename, config_bytes) in args.iter().zip(contents) {
         let config_str = match String::from_utf8(config_bytes) {
             Ok(s) => s,
             Err(e) => {

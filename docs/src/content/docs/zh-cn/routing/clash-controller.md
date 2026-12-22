@@ -117,6 +117,52 @@ CLI 可以公开 Clash API 的记录子集。除非配置了监听器，否则�
 
 所有输入文件中只允许有一个 `cache_file_path`。它的缺失会导致持久性失效；相对路径根据进程工作目录进行解析。该文件是 shoes 特定版本的 JSON，而不是 sing-box/Mihomo 数据库。父目录必须存在，并且 Unix 缓存/锁定文件必须是私有的。显式 API 选择优先于 `default`，然后是第一个成员。启动/重新加载从不保存默认值或重写 YAML。每个接受的选择 PUT 都会在发布新选择之前保存。失败的保存使路由保持不变。原子替换后的错误可能会在磁盘上留下未确认的选择；日志报告了这种持久性的不确定性。已删除组的已保存条目将被保留。读取和写入均限制为 1 MiB；仅当 shoes 停止时删除过时的条目。
 
+<a id="reload-status"></a>
+## 重新加载状态
+
+`GET /configs` 带有 shoes 特有的 `shoesReload` 对象。改写配置并发送 SIGHUP 的程序可以据此判断这些文件是否已经生效。认证方式与其他端点相同。
+
+```json
+{
+  "generation": 1,
+  "configSha256": ["9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"],
+  "attempts": 1,
+  "last": {
+    "applied": false,
+    "configSha256": ["60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752"],
+    "error": {"stage": "prepare", "kind": "invalid_input"}
+  }
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `generation` | 已接受配置的编号，与连接的 `shoesGeneration` 相同。每次接受重新加载后增大，但可能跳号。 |
+| `configSha256` | 该代各命令行配置文件的 SHA-256，按顺序排列，格式与 `sha256sum` 输出一致。证书、规则列表等被引用文件不计入。 |
+| `attempts` | 进程启动以来已完成的重新加载次数，含接受和拒绝。 |
+| `last` | 最近一次完成的尝试；尚无尝试时为 `null`。 |
+| `last.applied` | 尝试被拒绝时为 `false`。 |
+| `last.configSha256` | 该次尝试读到的内容；无法读取文件时为 `null`。 |
+| `last.error` | `null`，或尝试停止的阶段和失败类别。 |
+
+`stage` 为 `read`、`parse`、`prepare`（旧配置仍在服务时的校验和准备）或 `activate`（新配置启动失败，已恢复旧配置）。`kind` 为 `invalid_input`、`invalid_data`、`not_found`、`permission_denied`、`already_exists`、`address_in_use`、`address_not_available`、`timed_out`、`unsupported` 或 `other`。错误消息可能引用配置值，因此只写入日志。
+
+shoes 在打印结束一次尝试的那一行之前就保存状态，因此读取 shoes 输出的程序无需轮询：发送 SIGHUP，等待下列某一行出现，然后读取一次 `GET /configs`。
+
+| 输出行 | 输出流 | 含义 |
+| --- | --- | --- |
+| `Servers ready` | stdout | 已应用。 |
+| `Reload rejected; current servers retained: <error>` | stderr | 在改动运行中的服务器之前就被拒绝。 |
+| `Reload rejected; previous servers restored: <error>` | stderr | 新服务器启动失败，已恢复旧服务器。 |
+| `Reload rejected; workers unavailable, recovery continues: <error>` | stderr | 在网络恢复期间被拒绝。 |
+| `Reload rejected; recovery will retry previous configuration: <error>` | stderr | 在网络恢复期间新服务器启动失败。 |
+| `Reload deferred until network recovery: <error>` | stderr | 尚未完成：`attempts` 没有增大。同一次重新加载会再次执行，并以上述某一行结束。 |
+
+这一行只说明一次尝试结束了，并不说明它读了哪些文件，因此要比较哈希。`configSha256` 是该文件的哈希表示已应用；`last.configSha256` 是该哈希且 `applied: false` 表示被拒绝。其他哈希表示这次尝试读到的是旧文件，应等待下一行。重新加载期间到达的信号会合并为随后的一次尝试，因此读取前就被替换的文件永远不会被报告，只需等待最新的一个。对未改变的文件发送 SIGHUP 也是一次新尝试。
+
+状态只在尝试结束后改变，因此不会指向仍可能回滚的候选配置；激活期间 `/proxies` 可能短暂显示候选配置。由文件变化或规则更新触发的自动重新加载同样计数。因[网络恢复](/zh-cn/config/tun/)而推迟的重新加载在完成时计数。进程退出（例如回滚失败后）则不再报告。
+
+<a id="api-behavior"></a>
 ## API行为
 
 支持的端点：`/version`、只读 `/configs`、`/proxies`、`/group`、选择器 PUT、节点/组 `/delay`、只读 `/rules`、`/connections` 快照和 DELETE 取消，以及 WebSocket/NDJSON `/traffic`、`/memory` 和 `/logs`。提供者集合返回`{"providers":{}}`。流量计数器测量出站应用程序负载，而不是标头、填充或重传。排除探针、内部DNS/承载层流量以及未经身份验证的伪装/后备转发；合成假 DNS 答案和 ICMP 不表示为连接。连接速度由仪表板从连续的字节计数器得出。过程/GeoIP 数据不是捏造的。

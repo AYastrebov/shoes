@@ -24,6 +24,9 @@ reload loop: reload-only PEM changes require restarting the embedded instance.
 
 On Linux, if directory permissions prevent watching a readable configuration's parent, startup falls back to direct file watches and logs a warning. In-place edits remain detectable, but atomic replacements may be missed; use SIGHUP or grant directory read permission when replacing files.
 
+A [Clash controller](/routing/clash-controller/#reload-status) reports which
+configuration files are accepted and whether the latest reload was refused.
+
 During ordinary reloads, replacement configurations, certificates, and DNS resolvers are prepared while
 the current listeners continue serving. A preparation failure leaves the current
 configuration running. Unchanged fixed TCP listen addresses retain their sockets

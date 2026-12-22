@@ -9,6 +9,7 @@ use tokio::task::JoinHandle;
 use crate::address::NetLocation;
 use crate::config::ResolvedConfig;
 use crate::config::{self, BindLocation, Config, ValidatedConfigs};
+use crate::control::reload::{ReloadError, ReloadStage, ReloadStatus};
 use crate::dns::{self, DnsRegistry};
 use crate::option_util::OneOrSome;
 use crate::resources;
@@ -972,10 +973,16 @@ async fn run_inner(
 ) -> io::Result<()> {
     let (change_tx, mut changes) = mpsc::channel(1);
     let mut watches = ConfigWatches::new(&paths, change_tx, no_reload)?;
+    let contents = tokio::select! {
+        biased;
+        _ = shutdown.recv() => return Ok(()),
+        result = config::read_config_files(&paths) => result?,
+    };
+    let digests = crate::control::reload::digests(&contents);
     let configs = tokio::select! {
         biased;
         _ = shutdown.recv() => return Ok(()),
-        result = config::load_config_files(&paths) => result?,
+        result = config::parse_config_files(&paths, contents) => result?,
     };
     let mut lifetime = crate::network_tasks::NetworkLifetime::default();
     *network = lifetime
@@ -1005,6 +1012,7 @@ async fn run_inner(
     if let (Some(control), Some(generation)) = (control.as_ref(), prepared.generation.as_ref()) {
         control.runtime.begin_activation(generation).await?;
         control.runtime.publish(generation.clone()).await?;
+        *control.runtime.reload.write() = ReloadStatus::started(generation.id, digests);
         if !control.runtime.config.listeners.is_empty() {
             *api = Some(crate::clash_api::ApiService::start(control.runtime.clone()).await?);
         }
@@ -1211,6 +1219,9 @@ async fn run_inner(
             watches.discovered(paths, recovery, root)
         };
         let topology = network.topology();
+        // What this attempt read and how far it got, for the status report.
+        let mut digests = None;
+        let mut stage = ReloadStage::Read;
         let candidate = tokio::select! {
             biased;
             _ = shutdown.recv() => return running.shutdown_network(&[&prepared], network).await,
@@ -1219,14 +1230,18 @@ async fn run_inner(
                 return Err(error);
             },
             result = wait_with_reconciliation(async {
-                let configs = config::load_config_files(&paths).await?;
+                let contents = config::read_config_files(&paths).await?;
+                digests = Some(crate::control::reload::digests(&contents));
+                stage = ReloadStage::Parse;
+                let configs = config::parse_config_files(&paths, contents).await?;
+                stage = ReloadStage::Prepare;
                 lifetime.scope(prepare_tracking(&paths, configs, Some(&prepared.dns), Some(&prepared), &mut discovered, control, &topology)).await
             }, network) => result,
         };
         let mut candidate = match candidate {
             Ok(Some(Ok(candidate))) => candidate,
             Ok(Some(Err(error))) => {
-                report_reload_rejection(&error, reconnecting);
+                reject_reload(control.as_ref(), digests, stage, &error, reconnecting);
                 continue;
             }
             Ok(None) => {
@@ -1246,14 +1261,14 @@ async fn run_inner(
         ) {
             Ok(listeners) => listeners,
             Err(error) => {
-                report_reload_rejection(&error, reconnecting);
+                reject_reload(control.as_ref(), digests, stage, &error, reconnecting);
                 continue;
             }
         };
         if let (Some(control), Some(generation)) = (control.as_ref(), candidate.generation.as_ref())
             && let Err(error) = control.runtime.begin_activation(generation).await
         {
-            report_reload_rejection(&error, reconnecting);
+            reject_reload(Some(control), digests, stage, &error, reconnecting);
             continue;
         }
         let retirement = async {
@@ -1347,6 +1362,10 @@ async fn run_inner(
                     "Reload activation failed: {error}; {operation} failed: {fallback_error}; shutdown: {cleanup:?}"
                 )));
             }
+            // A deferred reload is not over: the same files are tried again.
+            if !(reconnecting && pending_reload) {
+                record_refusal(control.as_ref(), digests, ReloadStage::Activate, &error);
+            }
             if reconnecting {
                 if pending_reload {
                     eprintln!("Reload deferred until network recovery: {error}");
@@ -1362,6 +1381,14 @@ async fn run_inner(
             continue;
         }
         watches.activated(&candidate.validated.reload_files);
+        if let (Some(control), Some(generation)) = (control.as_ref(), candidate.generation.as_ref())
+        {
+            control
+                .runtime
+                .reload
+                .write()
+                .applied(generation.id, digests.unwrap_or_default());
+        }
         let mut retired = std::mem::replace(&mut prepared, candidate);
         retired.certificates.shutdown().await;
         // Releases retired listener descriptors before announcing readiness.
@@ -1374,13 +1401,37 @@ async fn run_inner(
     }
 }
 
-fn report_reload_rejection(error: &io::Error, reconnecting: bool) {
+// The status is stored before the line that announces the refusal: a supervisor
+// waits for that line and then reads the status once.
+fn reject_reload(
+    control: Option<&crate::control::runtime::ControlService>,
+    digests: Option<Vec<String>>,
+    stage: ReloadStage,
+    error: &io::Error,
+    reconnecting: bool,
+) {
+    record_refusal(control, digests, stage, error);
     let status = if reconnecting {
         "workers unavailable, recovery continues"
     } else {
         "current servers retained"
     };
     eprintln!("Reload rejected; {status}: {error}");
+}
+
+fn record_refusal(
+    control: Option<&crate::control::runtime::ControlService>,
+    digests: Option<Vec<String>>,
+    stage: ReloadStage,
+    error: &io::Error,
+) {
+    if let Some(control) = control {
+        control
+            .runtime
+            .reload
+            .write()
+            .refused(digests, ReloadError::new(stage, error));
+    }
 }
 
 async fn wait_with_reconciliation<T>(

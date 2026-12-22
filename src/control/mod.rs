@@ -5,6 +5,7 @@ pub(crate) mod connection_notes_allocation_tests;
 pub mod flows;
 pub mod logs;
 pub(crate) mod probes;
+pub mod reload;
 pub mod rules;
 pub mod runtime;
 pub mod selection;
