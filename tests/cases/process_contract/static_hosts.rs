@@ -240,3 +240,85 @@ async fn static_hosts_unspecified_address_blocks_without_dialing_or_fake_dns() {
         assert!(process.exit().await.success());
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn global_https_suppression_covers_every_name_and_overrides_fake_dns() {
+    async fn ask(port: u16, name: &str, kind: RecordType) -> Option<Message> {
+        let association = Socks5UdpAssociation::connect("127.0.0.1", port)
+            .await
+            .unwrap();
+        let mut request = Message::query();
+        request.metadata.id = 92;
+        request.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+        let reply = association
+            .send_to_with_timeout(
+                shoes_test_support::socks5::SocksDestination::Ip("198.18.0.1:53".parse().unwrap()),
+                &request.to_vec().unwrap(),
+                Duration::from_secs(2),
+            )
+            .await
+            .ok()?;
+        Some(Message::from_vec(&reply).unwrap())
+    }
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.yaml");
+        let upstream = tokio::net::UdpSocket::bind("0.0.0.0:0").await.unwrap();
+        let port = available_address().port();
+        let mut config = json!([
+            {"global_settings": {"dns_https_records": "suppress"}},
+            {"dns_group": "shared",
+             "dns_servers": format!("udp://127.0.0.1:{}", upstream.local_addr().unwrap().port()),
+             "fake_ip": {"https_records": "forward"},
+             "hosts": {"static.invalid": "0.0.0.0"}},
+            {"address": format!("0.0.0.0:{port}"),
+             "protocol": {"type": "socks", "udp_enabled": true}, "dns": {"servers": "shared"}}
+        ]);
+        std::fs::write(&path, config.to_string()).unwrap();
+        let mut process = Process::start(&path, &["--no-reload"]);
+        process.wait_for("Servers ready").await;
+
+        for name in ["static.invalid.", "other.invalid."] {
+            for kind in [RecordType::HTTPS, RecordType::SVCB] {
+                let reply = ask(port, name, kind).await.unwrap();
+                assert_eq!(
+                    reply.metadata.response_code,
+                    ResponseCode::NoError,
+                    "{name}"
+                );
+                assert!(reply.answers.is_empty(), "{name}");
+                assert_eq!(reply.queries[0].query_type, kind);
+            }
+        }
+        // Other types keep their answers.
+        assert_eq!(
+            ask(port, "static.invalid.", RecordType::A)
+                .await
+                .unwrap()
+                .answers
+                .len(),
+            1
+        );
+        assert_eq!(
+            upstream.try_recv(&mut [0; 512]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // Forwarding is the default, and a reload restores it.
+        config.as_array_mut().unwrap().remove(0);
+        std::fs::write(&path, config.to_string()).unwrap();
+        process.signal(libc::SIGHUP);
+        process.wait_for("Servers ready").await;
+        let mut packet = [0; 512];
+        let (_, forwarded) = tokio::join!(
+            ask(port, "other.invalid.", RecordType::HTTPS),
+            tokio::time::timeout(Duration::from_secs(5), upstream.recv_from(&mut packet)),
+        );
+        forwarded.unwrap().unwrap();
+        process.signal(libc::SIGTERM);
+        assert!(process.exit().await.success());
+    })
+    .await
+    .unwrap();
+}

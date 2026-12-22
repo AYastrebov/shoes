@@ -199,3 +199,27 @@ or make an invalid upstream configuration valid.
 Reloading installs the new map for new work. Existing connections and application
 DNS caches may retain old addresses. Remove `hosts` and reload to restore normal
 resolution; no system hosts file or Hickory dependency changes are required.
+
+## Suppressing HTTPS and SVCB
+
+```yaml
+- global_settings:
+    dns_https_records: suppress   # default: forward
+```
+
+`suppress` answers every HTTPS (65) and SVCB (64) query with an empty successful
+response, without asking an upstream. It covers every name, including `hosts`
+entries, and every DNS group, the default and system resolvers included. Other
+record types are unaffected. Clients then cannot use address hints or ECH from
+these records, which would otherwise bypass address-based blocking and
+hostname routing.
+
+It applies to the DNS queries shoes answers: those a TUN intercepts with
+`dns_hijack`, and port 53 traffic that an inbound with
+[Fake DNS](/dns/fake/) intercepts. Port 53 traffic that is only relayed to the
+server the application chose is not changed, and neither is encrypted DNS
+between an application and its server.
+
+This setting overrides `fake_ip.https_records`: with `suppress` here, `forward`
+there has no effect. With the default `forward`, `fake_ip.https_records` still
+decides for the names Fake DNS covers.

@@ -1401,3 +1401,34 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
         debug
     );
 }
+
+// A TUN that hijacks DNS without a `dns` section asks the system resolver.
+// Its endpoints are all forbidden here, so a forwarded query cannot leave.
+#[tokio::test]
+async fn the_default_resolver_answers_hijacked_https_queries_empty() {
+    use hickory_resolver::proto::op::{Message, Query, ResponseCode};
+    use hickory_resolver::proto::rr::{Name, RecordType};
+
+    for (setting, code) in [
+        (HttpsRecords::Forward, ResponseCode::ServFail),
+        (HttpsRecords::Suppress, ResponseCode::NoError),
+    ] {
+        let mut registry = DnsRegistry::new();
+        registry.limits.dns_https_records = setting;
+        registry.forbidden = Arc::from(["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]);
+        let context = crate::dns::DnsContext::real(registry.get_or_create_default());
+        let mut request = Message::query();
+        request.add_query(Query::query(
+            Name::from_ascii("name.invalid.").unwrap(),
+            RecordType::HTTPS,
+        ));
+        let reply = context
+            .exchange(request.to_vec().unwrap(), false)
+            .await
+            .unwrap()
+            .unwrap();
+        let reply = Message::from_vec(&reply).unwrap();
+        assert_eq!(reply.metadata.response_code, code, "{setting:?}");
+        assert!(reply.answers.is_empty());
+    }
+}

@@ -130,6 +130,12 @@ VPN hosts to avoid depending on DNS routed through the VPN itself.
 See [reload behavior](/operations/reload/) and the complete
 [`ntp.yaml` example](/examples/ntp/).
 
+## HTTPS and SVCB records
+
+`dns_https_records` is `forward` (default) or `suppress`, which answers every
+HTTPS and SVCB query empty. See
+[suppressing HTTPS and SVCB](/dns/configuration/#suppressing-https-and-svcb).
+
 ## Admission caps
 
 Each cap accepts a positive integer, or omission/null for unlimited. Zero is

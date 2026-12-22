@@ -7,8 +7,10 @@ use ipnetwork::IpNetwork;
 use rustc_hash::FxHashMap;
 
 use super::context::{DnsContext, FakeDnsResolver};
+use super::fake_ip::HttpsRecords;
 use super::fake_ip::{FakeIpOptions, FakeIpPool};
 use super::hosts::HostsResolver;
+use super::https_records::SuppressHttpsRecords;
 use super::real_only;
 use super::system::SystemResolver;
 use crate::config::{ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, ResolvedDnsConfig};
@@ -200,8 +202,17 @@ impl DnsRegistry {
         }
     }
 
+    /// Applies the DNS settings that hold for every resolver.
+    fn answering(&self, resolver: Arc<dyn Resolver>) -> Arc<dyn Resolver> {
+        match self.limits.dns_https_records {
+            HttpsRecords::Forward => resolver,
+            HttpsRecords::Suppress => Arc::new(SuppressHttpsRecords(resolver)),
+        }
+    }
+
     /// Register a DNS group.
     pub fn register(&mut self, name: String, resolver: Arc<dyn Resolver>) {
+        let resolver = self.answering(resolver);
         self.groups.insert(name, super::network::scoped(resolver));
     }
 
@@ -217,19 +228,20 @@ impl DnsRegistry {
     /// Gets or creates the guarded underlying system resolver with cached native lookups.
     /// Used when the effective DNS binding has no group after inheritance.
     pub fn get_or_create_default(&mut self) -> Arc<dyn Resolver> {
+        if let Some(resolver) = &self.default_resolver {
+            return resolver.clone();
+        }
         let forbidden = self.forbidden.clone();
-        self.default_resolver
-            .get_or_insert_with(|| {
-                super::network::scoped(real_only(
-                    Arc::new(SystemResolver::new(
-                        Arc::new(CachingNativeResolver::new()),
-                        forbidden.clone(),
-                        Duration::from_secs(5),
-                    )),
-                    forbidden,
-                ))
-            })
-            .clone()
+        let resolver = super::network::scoped(self.answering(real_only(
+            Arc::new(SystemResolver::new(
+                Arc::new(CachingNativeResolver::new()),
+                forbidden.clone(),
+                Duration::from_secs(5),
+            )),
+            forbidden,
+        )));
+        self.default_resolver = Some(resolver.clone());
+        resolver
     }
 
     /// Gets the resolver for a compiled listener binding, or the underlying system resolver.
@@ -975,8 +987,12 @@ pub async fn build_dns_registry_for_runtime(
                     pool: pool.clone(),
                 },
             );
-            let context =
-                Arc::new(DnsContext::with_pool(options, real.clone(), pool)?.with_hosts(hosts));
+            // Intercepted queries reach the context without the registered
+            // resolver around it, so its upstream needs the same settings.
+            let context = Arc::new(
+                DnsContext::with_pool(options, registry.answering(real.clone()), pool)?
+                    .with_hosts(hosts),
+            );
             Arc::new(FakeDnsResolver::new(real, context))
         } else {
             if old.is_some() {

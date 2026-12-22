@@ -73,6 +73,10 @@ NTP 通过 shoes 的受保护、遵循路由策略的 UDP 套接字直接发送�
 参见[重载行为](/zh-cn/operations/reload/)及完整的 [`ntp.yaml` 示例](/zh-cn/examples/ntp/)。
 
 <a id="admission-caps"></a>
+## HTTPS 和 SVCB 记录
+
+`dns_https_records` 为 `forward`（默认）或 `suppress`，后者对所有 HTTPS 和 SVCB 查询返回空应答。请参阅[屏蔽 HTTPS 和 SVCB](/zh-cn/dns/configuration/#suppressing-https-and-svcb)。
+
 ## 准入上限
 
 每个上限接受正整数，或省略/空以表示无限。零被拒绝。 `max_streams_per_connection` 另外不能超过 65,535。

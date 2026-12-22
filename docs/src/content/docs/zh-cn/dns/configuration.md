@@ -139,3 +139,17 @@ DNS 上游自身的主机名及其代理链使用独立的 `bootstrap_url` 策�
 
 重新加载配置后，新请求使用新映射；已有连接及应用 DNS 缓存可能继续使用旧地址。
 删除 `hosts` 并重新加载即可恢复正常解析，无需修改系统 hosts 文件或 Hickory 依赖。
+
+<a id="suppressing-https-and-svcb"></a>
+## 屏蔽 HTTPS 和 SVCB
+
+```yaml
+- global_settings:
+    dns_https_records: suppress   # 默认：forward
+```
+
+`suppress` 对每个 HTTPS (65) 和 SVCB (64) 查询返回空的成功应答，且不询问上游。它覆盖所有名称（包括 `hosts` 条目）和所有 DNS 组（包括默认解析器和系统解析器）。其他记录类型不受影响。客户端因此无法使用这些记录中的地址提示或 ECH，否则它们可以绕过基于地址的屏蔽和基于主机名的路由。
+
+它作用于由 shoes 应答的 DNS 查询：TUN 通过 `dns_hijack` 拦截的查询，以及启用 [Fake DNS](/zh-cn/dns/fake/) 的入站拦截的 53 端口流量。仅转发到应用程序所选服务器的 53 端口流量不会被修改，应用程序与其服务器之间的加密 DNS 也不会。
+
+此设置优先于 `fake_ip.https_records`：这里设为 `suppress` 时，那里的 `forward` 不起作用。保持默认的 `forward` 时，Fake DNS 覆盖的名称仍由 `fake_ip.https_records` 决定。

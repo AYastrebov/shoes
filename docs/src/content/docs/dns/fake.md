@@ -78,6 +78,8 @@ fake_ip:
 - `https_records: forward` preserves HTTPS/SVCB answers; `suppress` returns
   empty successful answers for both types. Forwarded address hints and ECH can
   bypass hostname-based routing; suppression trades away those capabilities.
+  [`global_settings.dns_https_records: suppress`](/dns/configuration/#suppressing-https-and-svcb)
+  suppresses them for every name and overrides `forward` here.
 - Other record types use real upstream exchange. Valid negative/error answers
   are retained. Multi-question queries receive FORMERR; TSIG/SIG(0), zone
   transfers, and non-query operations are refused. Synthesized answers are

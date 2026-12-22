@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::dns::fake_ip::HttpsRecords;
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GlobalSettings {
     #[serde(flatten)]
@@ -59,6 +61,14 @@ pub struct GlobalLimits {
     pub quic_socket_buffer: usize,
     pub wireguard_socket_buffer: usize,
     pub reload_grace_secs: u64,
+    /// `suppress` answers every HTTPS and SVCB query empty, whatever a Fake DNS
+    /// context says.
+    #[serde(skip_serializing_if = "is_forward")]
+    pub dns_https_records: HttpsRecords,
+}
+
+fn is_forward(value: &HttpsRecords) -> bool {
+    *value == HttpsRecords::Forward
 }
 
 impl Default for GlobalLimits {
@@ -77,6 +87,7 @@ impl Default for GlobalLimits {
             quic_socket_buffer: 8 << 20,
             wireguard_socket_buffer: 4 << 20,
             reload_grace_secs: 300,
+            dns_https_records: HttpsRecords::Forward,
         }
     }
 }
