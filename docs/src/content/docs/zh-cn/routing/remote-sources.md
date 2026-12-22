@@ -45,16 +45,51 @@ description: "下载、缓存、刷新和验证远程规则数据。"
 
 该目录不必由运行 Shoes 的用户拥有：读取、写入和搜索权限可以来自所有者权限、组权限或 ACL，但缓存目录不得允许其他所有用户写入。必须信任目录所有者以及能够写入该目录或其父目录的用户，因为他们可以删除或替换目录项，包括回滚到先前保存的规则。每个运行 Shoes 的用户账户应使用独立的缓存目录。缓存文件和锁定、暂存文件仍必须属于运行 Shoes 的用户。缓存文件必须是普通文件、只有一个硬链接、不可由组或其他用户写入，并且没有 setuid、setgid 或粘性模式位。获取租约和缓存 I/O 时，任何路径组件中的符号链接和 `..` 遍历都会被拒绝。 `owner.lock`、`.shoes-update.lock` 和 `.shoes-update.tmp` 边车已保留。守护进程拥有独占目录租约；另一个守护进程不能同时使用同一目录。替换目录或`owner.lock`使租约失效；随后的运行时缓存读取和写入将被拒绝，直到重新启动为止，而无需获取替换租约。保留的规则、下载和配置重新加载可以在内存中继续。共享缓存的相同声明会被去重；相互矛盾的声明将被拒绝。仅限本地的文件源未更改。
 
+## 日志中的名称
+
+来源可以带一个 `name`：1 到 64 个 ASCII 字母、数字、`.`、`_` 或 `-`。
+
+```yaml
+- name: ads
+  url: https://example.net/ads.srs?token=...
+  download: {client_chain: direct, bootstrap_url: system}
+  action: block
+```
+
+日志和错误用 `name` 称呼来源，使消息易于阅读。
+名称按原样打印，因此不得包含机密。一个名称只代表一个来源：相同的 URL 或路径、`code`、`attributes` 和
+`behavior`。两个来源使用同一名称，或一个来源有两个名称，都是配置错误。重复声明来源时省略名称是允许的。
+
+没有名称时，本地来源以路径称呼。远程来源称为 `scheme://host[:port]/...#<8 位十六进制数字>`，因为主机名之后的
+任何位置都可能含有令牌。这些数字是 URL 与解码选项的哈希开头，该哈希用于命名生成的缓存文件 `<hash>.rules`；
+显式指定缓存 `path` 不会改变它们。
+
+下表中的 `<source>` 即该名称：
+
+| 日志行 | 出现时机 |
+| --- | --- |
+| `rule bootstrap <source>: <error>` | 启动或重新加载时必需的下载失败。启动时打印在 `Could not validate config files [..]: ` 之后，重新加载时打印在某个 [`Reload rejected` 前缀](/zh-cn/routing/clash-controller/#重新加载状态)之后。错误后可能跟 `; no direct fallback`。 |
+| `rule source <source>: <error>` | 来源的内容或声明被拒绝。 |
+| `Remote rules retained for <source>: <error>` | 定期刷新失败；保留之前的规则。 |
+| `Remote rules updated: <source>` / `Remote rules unchanged: <source>` | 定期刷新成功。 |
+| `Bootstrapping remote rules <source>` | 开始必需的下载。 |
+| `Loaded rule source <source> (<format>, <n> bytes) in <time>` | 来源已解码。 |
+| `Remote rule cache unavailable for <source>: <error>; fetching fresh rules` | 缓存副本不可用。 |
+| `Remote rule cache not saved for <source>: <error>; validated rules remain available in memory` | 保存失败。 |
+| `Not checked: content of remote rule set <source> (no cached copy)` | 由 `check` 和 `--dry-run` 打印。 |
+
+## 格式与刷新
+
 `format` 仍然是可选的：显式覆盖、识别的 SRS/MRS 签名、URL 路径名扩展（忽略查询），然后是缓存路径扩展。支持所有本地解码器； DAT 仍然需要显式格式/代码，而 Mihomo YAML/文本需要行为。无效解码永远不会重试不同的格式。
 
 `update_interval` 默认为 `24h`；使用正整数与 `s`、`m`、`h` 或 `d`（从 `1s` 到 `365d`）。守护进程启动将有效的缓存源恢复到内存中。在准备候选监听器之前，将通过其配置的下载路由获取丢失、不可读、无效或空的缓存源。不安全的文件永远不会被读取或替换；新下载的内容可能仍会在内存中运行。配置 `rule_cache_dir` 时，初始目录创建和独占租约获取必须成功。重新加载更喜欢保留规则，因此删除或编辑缓存不会强制重新获取。更改保留源的 URL 或解码选项会获取新源，而不是重用其旧缓存。 `check` 和 `--dry-run` 严格保持离线状态：不进行提取、目录创建、租赁或安装。没有缓存副本的源（包括所有仅内存源）按其声明被接受，输出中会列出它：
 
 ```text
-Not checked: content of remote rule set remote:<hash>.rules from https://example.net (no cached copy)
+Not checked: content of remote rule set https://example.net/...#1f0c9a3e (no cached copy)
 Configuration valid
 ```
 
-只打印 URL 的源站部分。对这类源仍会检查：URL、`download` 和 `update_interval`；与 `format` 或扩展名所指格式矛盾的选项；以及下述引导限制，因为无缓存启动时必须下载它。解码、空列表、按真实内容计算的编译预算和可达性留给启动或重新加载。存在但无效或不安全的缓存文件仍会使检查失败，尽管启动时会下载替代内容。
+来源按与其他位置相同的方式[命名](#日志中的名称)。对这类源仍会检查：URL、`download` 和 `update_interval`；与 `format` 或扩展名所指格式矛盾的选项；以及下述引导限制，因为无缓存启动时必须下载它。解码、空列表、按真实内容计算的编译预算和可达性留给启动或重新加载。存在但无效或不安全的缓存文件仍会使检查失败，尽管启动时会下载替代内容。
 
 Bootstrap 下载支持内置 `direct`、内联 TCP 代理链和池，以及具有内联、命名或文件支持 PEM 的正常出站 TLS 设置。其 `bootstrap_url` 必须是 `system` 或文字 IP `udp://`、`tcp://`、`tls://` 或 `https://` DNS URL。目标和代理主机名使用该解析器。每个池成员都必须得到支持。引导程序不支持用户定义的命名客户端组（包括普通循环组）、选择器、URL 测试组、命名 DNS 组、WireGuard、QUIC 代理传输和 H3 DNS。名为 `system` 的 DNS 组仍然是命名组，而不是内置解析器。没有失败或不受支持的路由回退到直接 TCP 或系统 DNS。文字引导 DNS URL 保留其现有的直接路由语义； OS VPN/TUN 路由仍然适用。
 

@@ -77,6 +77,10 @@ fn assert_unchecked(output: &std::process::Output) {
 }
 
 async fn request(listener: &TcpListener) -> TcpStream {
+    request_head(listener).await.0
+}
+
+async fn request_head(listener: &TcpListener) -> (TcpStream, String) {
     timeout(Duration::from_secs(8), async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
@@ -84,13 +88,17 @@ async fn request(listener: &TcpListener) -> TcpStream {
             bytes.push(stream.read_u8().await.unwrap());
             assert!(bytes.len() < 16384);
         }
-        stream
+        (stream, String::from_utf8_lossy(&bytes).into_owned())
     })
     .await
     .unwrap()
 }
 
 async fn respond(mut stream: TcpStream, body: &[u8]) {
+    respond_on(&mut stream, body).await;
+}
+
+async fn respond_on(stream: &mut TcpStream, body: &[u8]) {
     stream
         .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes())
         .await
@@ -522,9 +530,23 @@ async fn offline_checks_validate_what_an_uncached_source_declares() {
     std::fs::write(&path, config(&source, None)).unwrap();
     let output = command(&path, &["--dry-run"]).await;
     assert_unchecked(&output);
+    let line =
+        |name: &str| format!("Not checked: content of remote rule set {name} (no cached copy)");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let prefix = line("https://lists.invalid/...#");
+    let (prefix, suffix) = prefix.split_once(" (").unwrap();
+    let found = stdout.lines().find(|line| line.starts_with(prefix));
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains(" from https://lists.invalid (no cached")
+        found.is_some_and(|line| line.ends_with(suffix) && is_short_hash(&line[prefix.len()..])),
+        "{stdout}"
     );
+    let mut tagged = source.clone();
+    tagged["name"] = serde_json::json!("ads-list");
+    std::fs::write(&path, config(&tagged, None)).unwrap();
+    let output = command(&path, &["--dry-run"]).await;
+    assert_unchecked(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(&line("ads-list")), "{stdout}");
     let named = serde_json::json!({"dns_group": "named", "dns_servers": "udp://192.0.2.53"});
     for (field, value, extra, expected) in [
         (
@@ -1273,4 +1295,227 @@ async fn public_https_bootstrap_and_refresh_use_verified_tls() {
         assert!(child.exit().await.success());
         assert!(command(&path, &["--dry-run"]).await.status.success());
     }
+}
+
+/// Eight hex digits followed by anything that is not one.
+fn is_short_hash(text: &str) -> bool {
+    text.len() >= 8
+        && text.bytes().take(8).all(|byte| byte.is_ascii_hexdigit())
+        && !text.as_bytes().get(8).is_some_and(u8::is_ascii_hexdigit)
+}
+
+/// The first line containing `marker`; no line up to it may hold a token.
+async fn line_with(child: &mut Process, marker: &str) -> String {
+    let mut seen = String::new();
+    let found = timeout(Duration::from_secs(8), async {
+        while let Some(line) = child.lines.recv().await {
+            assert!(!line.contains("SECRET"), "{line}");
+            seen.push_str(&line);
+            seen.push('\n');
+            if line.contains(marker) {
+                return Some(line);
+            }
+        }
+        None
+    })
+    .await;
+    match found {
+        Ok(Some(line)) => line,
+        _ => panic!("no line with {marker:?}:\n{seen}"),
+    }
+}
+
+async fn refuse(stream: TcpStream) {
+    let mut stream = stream;
+    stream
+        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_list_is_named_at_startup_on_refresh_and_on_reload_without_its_token() {
+    let dir = directory();
+    let path = dir.path().join("config.yaml");
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", origin.local_addr().unwrap());
+    let address = available_address();
+    let target = "127.0.0.1:9".parse().unwrap();
+    let write = |names: &[Option<&str>]| {
+        let mut config = write_memory_config(
+            &path,
+            address,
+            target,
+            &format!("{base}/SECRET-PATH/first.json?token=SECRET"),
+            "1s",
+        );
+        let template = config[0]["rules"][0].clone();
+        let rules = config[0]["rules"].as_array_mut().unwrap();
+        for (index, name) in names.iter().enumerate() {
+            let mut rule = template.clone();
+            if index != 0 {
+                rule["url"] = format!("{base}/SECRET-PATH/added.json?token=SECRET").into();
+            }
+            if let Some(name) = name {
+                rule["name"] = (*name).into();
+            }
+            if index == 0 {
+                rules[0] = rule;
+            } else {
+                rules.insert(index, rule);
+            }
+        }
+        std::fs::write(&path, config.to_string()).unwrap();
+    };
+
+    for (name, expected) in [
+        (Some("ads-list"), "ads-list: ".to_string()),
+        (None, format!("{base}/...#")),
+    ] {
+        write(&[name]);
+        let mut child = Process::start(&path, &[]);
+        refuse(request(&origin).await).await;
+        line_with(&mut child, &format!("rule bootstrap {expected}")).await;
+        assert!(!child.exit().await.success());
+    }
+
+    write(&[Some("ads-list")]);
+    // The refresh lines are warnings, below what the other tests ask for.
+    let mut child = Process::from_child(
+        Command::new(env!("CARGO_BIN_EXE_shoes"))
+            .args(["-t", "1"])
+            .arg(&path)
+            .env("RUST_LOG", "warn")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    respond(request(&origin).await, MISS).await;
+    line_with(&mut child, "Servers ready").await;
+    refuse(request(&origin).await).await;
+    line_with(&mut child, "Remote rules retained for ads-list: ").await;
+
+    // The reload reuses the first list and fails on the one it adds. A refresh of
+    // the first list may arrive before it.
+    write(&[Some("ads-list"), Some("new-list")]);
+    loop {
+        let mut stream = request_head(&origin).await;
+        if stream.1.starts_with("GET /SECRET-PATH/added.json") {
+            refuse(stream.0).await;
+            break;
+        }
+        respond_on(&mut stream.0, MISS).await;
+    }
+    line_with(&mut child, "rule bootstrap new-list: ").await;
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+}
+
+#[tokio::test]
+async fn a_rule_source_name_stands_for_one_source() {
+    let dir = directory();
+    let path = dir.path().join("config.yaml");
+    let source = |name: &str, url: &str| {
+        serde_json::json!({"name": name, "url": url, "action": "block",
+            "download": {"client_chain": "direct", "bootstrap_url": "system"}})
+    };
+    for (rules, expected) in [
+        (
+            vec![source(
+                "https://lists.invalid/?token=SECRET",
+                "https://a.invalid/",
+            )],
+            "rule source name must be 1-64 ASCII letters, digits, '.', '_' or '-'",
+        ),
+        (
+            vec![
+                source("ads", "https://a.invalid/?token=SECRET"),
+                source("ads", "https://b.invalid/?token=SECRET"),
+            ],
+            "rule source name 'ads' is used for two different sources",
+        ),
+        (
+            vec![
+                source("ads", "https://a.invalid/?token=SECRET"),
+                source("more", "https://a.invalid/?token=SECRET"),
+            ],
+            "one rule source has two names: 'ads' and 'more'",
+        ),
+    ] {
+        std::fs::write(
+            &path,
+            serde_json::json!([{"address": "127.0.0.1:1", "protocol": {"type": "socks"},
+                "rules": rules}])
+            .to_string(),
+        )
+        .unwrap();
+        let output = command(&path, &["--dry-run"]).await;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{expected}");
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("SECRET"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn an_unnamed_list_is_named_by_its_origin_and_cache_hash_only() {
+    let dir = directory();
+    let path = dir.path().join("config.yaml");
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", origin.local_addr().unwrap());
+    let url = format!("{base}/SECRET-PATH/list.json?token=SECRET");
+    let mut config = write_config(
+        &path,
+        available_address(),
+        "127.0.0.1:9".parse().unwrap(),
+        &url,
+        "1s",
+    );
+    config[1]["rules"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("path");
+    std::fs::write(&path, config.to_string()).unwrap();
+    let mut child = Process::from_child(
+        Command::new(env!("CARGO_BIN_EXE_shoes"))
+            .args(["-t", "1"])
+            .arg(&path)
+            .env("RUST_LOG", "warn")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    respond(request(&origin).await, MISS).await;
+    line_with(&mut child, "Servers ready").await;
+    let cached = std::fs::read_dir(dir.path().join("cache"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .find(|name| name.ends_with(".rules"))
+        .unwrap();
+    let label = format!("{base}/...#{}", &cached[..8]);
+
+    // A redirect carries another URL with a token; neither is printed.
+    let mut stream = request(&origin).await;
+    stream
+        .write_all(b"HTTP/1.1 302 Found\r\nLocation: /SECRET?SECRET\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    line_with(&mut child, &format!("Remote rules retained for {label}: ")).await;
+    child.signal(libc::SIGTERM);
+    assert!(child.exit().await.success());
+
+    // Credentials are refused, without printing them either.
+    config[1]["rules"][0]["url"] = url.replace("http://", "http://SECRET:SECRET@").into();
+    std::fs::write(&path, config.to_string()).unwrap();
+    let output = command(&path, &["--dry-run"]).await;
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains(&format!("rule source {base}/...#"))
+            || error.contains("without credentials"),
+        "{error}"
+    );
+    assert!(!error.contains("SECRET"), "{error}");
 }

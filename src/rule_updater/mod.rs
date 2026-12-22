@@ -128,7 +128,7 @@ async fn save_cache<C>(
     if let Err(error) = Install::save(&source.path, bytes, digest, lease).await {
         log::warn!(
             "Remote rule cache not saved for {}: {error}; validated rules remain available in memory",
-            source.path.display()
+            source.label()
         );
     }
 }
@@ -293,16 +293,15 @@ impl Refresh {
                     log::info!(
                         "Remote rules {}: {}",
                         if changed { "updated" } else { "unchanged" },
-                        item.source.path.display()
+                        item.source.label()
                     );
                     if changed {
                         return;
                     }
                 }
-                Err(error) => log::warn!(
-                    "Remote rules retained for {}: {error}",
-                    item.source.path.display()
-                ),
+                Err(error) => {
+                    log::warn!("Remote rules retained for {}: {error}", item.source.label())
+                }
             }
         }
     }

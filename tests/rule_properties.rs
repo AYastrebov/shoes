@@ -10,6 +10,7 @@ const SEED: u64 = 0x726c_7365_745f_3234;
 
 fn rule_source(path: &Path, format: Format) -> RuleSource {
     RuleSource {
+        name: None,
         path: path.to_owned(),
         format: Some(format),
         behavior: (format == Format::MihomoText).then_some(Behavior::Domain),

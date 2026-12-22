@@ -43,6 +43,9 @@ pub enum Format {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleSource<C = crate::config::ClientChain> {
+    /// What logs, errors and the controller call this source instead of its URL or path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default)]
     pub path: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,6 +105,11 @@ pub(crate) struct SourceKey {
 }
 
 impl SourceKey {
+    /// The key labels are recorded under, before the format is known.
+    fn labelling<C>(source: &RuleSource<C>) -> Self {
+        Self::new(source.path.clone(), Format::Srs, source)
+    }
+
     fn new<C>(path: PathBuf, format: Format, source: &RuleSource<C>) -> Self {
         let mut attributes: Vec<_> = source
             .attributes
@@ -126,6 +134,7 @@ impl<C> RuleSource<C> {
         resolve: impl FnOnce(C) -> io::Result<D>,
     ) -> io::Result<RuleSource<D>> {
         Ok(RuleSource {
+            name: self.name,
             path: self.path,
             url: self.url,
             download: self
@@ -210,7 +219,46 @@ impl<C> RuleSource<C> {
         Ok(std::time::Duration::from_secs(secs))
     }
 
+    /// How this source is named wherever it is reported: its `name`, or else
+    /// its path. A URL may hold a token anywhere after the host, so an unnamed
+    /// remote source is its origin and the start of the hash that names its
+    /// cache file.
+    pub(crate) fn label(&self) -> String {
+        if let Some(name) = &self.name {
+            return name.clone();
+        }
+        let Some(raw) = &self.url else {
+            return self.path.display().to_string();
+        };
+        let origin = url::Url::parse(raw).ok().map(|url| url.origin());
+        match (origin, self.content_identity()) {
+            (Some(origin), Ok(identity)) if origin.is_tuple() => format!(
+                "{}/...#{}",
+                origin.ascii_serialization(),
+                &identity.to_hex()[..8]
+            ),
+            _ => "<invalid URL>".into(),
+        }
+    }
+
+    fn check_name(&self) -> io::Result<()> {
+        let valid = |name: &str| {
+            (1..=64).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        };
+        // The value is not quoted: a URL written here by mistake may hold a token.
+        match &self.name {
+            Some(name) if !valid(name) => Err(invalid(
+                "rule source name must be 1-64 ASCII letters, digits, '.', '_' or '-'",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn parsed_url(&self) -> io::Result<Option<url::Url>> {
+        self.check_name()?;
         let Some(raw) = &self.url else {
             if self.path.as_os_str().is_empty() {
                 return Err(invalid("local rule source requires path"));
@@ -261,6 +309,7 @@ fn extension(path: &Path) -> Option<Format> {
 impl RuleSource {
     pub(crate) fn from_path(path: PathBuf) -> Self {
         Self {
+            name: None,
             path,
             url: None,
             download: None,
@@ -304,7 +353,46 @@ pub fn dependencies(configs: &mut [Config]) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// A name has to mean one set, or a reader cannot match a report to it.
+fn check_names(configs: &mut [Config]) -> io::Result<()> {
+    let mut sources = std::collections::HashMap::<String, String>::new();
+    let mut names = std::collections::HashMap::<String, String>::new();
+    visit_sources(configs, &mut |source| {
+        source.check_name()?;
+        let Some(name) = source.name.clone() else {
+            return Ok(());
+        };
+        let origin = match &source.url {
+            Some(url) => ("url", url.clone()),
+            None => ("path", source.path.display().to_string()),
+        };
+        let identity = serde_json::to_string(&(
+            origin,
+            source.behavior,
+            source.code.as_ref().map(|code| code.to_ascii_lowercase()),
+            &source.attributes,
+        ))?;
+        if sources
+            .insert(name.clone(), identity.clone())
+            .is_some_and(|previous| previous != identity)
+        {
+            return Err(invalid(format!(
+                "rule source name '{name}' is used for two different sources"
+            )));
+        }
+        if let Some(previous) = names.insert(identity, name.clone())
+            && previous != name
+        {
+            return Err(invalid(format!(
+                "one rule source has two names: '{previous}' and '{name}'"
+            )));
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn remote_sources(configs: &mut [Config]) -> io::Result<Vec<RuleSource>> {
+    check_names(configs)?;
     let directory = cache_directory(configs)?;
     let mut sources = std::collections::BTreeMap::<PathBuf, RuleSource>::new();
     visit_sources(configs, &mut |source| {
@@ -333,9 +421,18 @@ pub(crate) fn remote_sources(configs: &mut [Config]) -> io::Result<Vec<RuleSourc
                 source.path = std::path::absolute(&source.path)?;
             }
         }
-        if let Some(previous) = sources.get(&source.path) {
-            if serde_json::to_value(previous)? != serde_json::to_value(&source)? {
+        if let Some(previous) = sources.get_mut(&source.path) {
+            // A repeated source need not repeat its name.
+            let unnamed = |source: &RuleSource| {
+                let mut source = source.clone();
+                source.name = None;
+                serde_json::to_value(source)
+            };
+            if unnamed(previous)? != unnamed(source)? {
                 return Err(invalid("conflicting remote sources share a cache path"));
+            }
+            if previous.name.is_none() {
+                previous.name.clone_from(&source.name);
             }
             return Ok(());
         }
@@ -353,7 +450,20 @@ pub(crate) fn normalize_sources(
     compiler: &mut Compiler,
 ) -> io::Result<Vec<RuleSource>> {
     let deliveries = remote_sources(configs)?;
+    // Recorded before the URLs, which name unnamed sources, are stripped below.
+    visit_sources(configs, &mut |source| {
+        if source.name.is_some() {
+            compiler
+                .labels
+                .insert(SourceKey::labelling(source), source.label());
+        }
+        Ok(())
+    })?;
     for source in &deliveries {
+        compiler
+            .labels
+            .entry(SourceKey::labelling(source))
+            .or_insert_with(|| source.label());
         compiler
             .remote_files
             .insert(source.path.clone(), source.url_format()?);
@@ -648,11 +758,19 @@ pub fn load(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
     Ok(())
 }
 
+fn label(source: &RuleSource<impl Sized>, compiler: &Compiler) -> String {
+    compiler
+        .labels
+        .get(&SourceKey::labelling(source))
+        .cloned()
+        .unwrap_or_else(|| source.label())
+}
+
 pub fn load_source(source: &RuleSource, compiler: &mut Compiler) -> io::Result<Arc<Predicate>> {
     read_source(source, compiler).map_err(|e| {
         io::Error::new(
             e.kind(),
-            format!("rule source {}: {e}", source.path.display()),
+            format!("rule source {}: {e}", label(source, compiler)),
         )
     })
 }
@@ -938,7 +1056,7 @@ fn read_data<C>(
     }
     log::info!(
         "Loaded rule source {} ({format:?}, {size} bytes) in {:?}",
-        source.path.display(),
+        label(source, compiler),
         start.elapsed()
     );
     compiler.sources.insert(key, predicate.clone());

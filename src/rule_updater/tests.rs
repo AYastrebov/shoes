@@ -554,6 +554,7 @@ async fn bootstrap_preflights_later_synthetic_endpoints_before_any_download() {
             first.download.as_mut().unwrap().bootstrap_url = "tcp://127.0.0.1:1".into();
             let mut second = first.clone();
             second.path = dir.path().join("second.json");
+            second.name = Some("second".into());
             match endpoint {
                 "destination" => second.url = Some("http://198.18.0.1/rules.json".into()),
                 "proxy" => {
@@ -595,7 +596,10 @@ async fn bootstrap_preflights_later_synthetic_endpoints_before_any_download() {
                 error.to_string().contains("synthetic"),
                 "{endpoint}: {error}"
             );
-            assert!(error.to_string().contains("second.json"), "{error}");
+            assert!(
+                error.to_string().contains("rule bootstrap second: "),
+                "{error}"
+            );
             assert!(!first.path.exists());
             assert!(!second.path.exists());
             assert!(
@@ -628,6 +632,7 @@ async fn bootstrap_preflights_managed_system_dns_before_any_download() {
     first.download.as_mut().unwrap().bootstrap_url = "tcp://192.0.2.53".into();
     let mut second = first.clone();
     second.path = dir.path().join("second.json");
+    second.name = Some("second".into());
     second.download.as_mut().unwrap().bootstrap_url = "system".into();
     let mut configs = configs(&first);
     configs.extend(self::configs(&second).into_iter().skip(1));
@@ -652,7 +657,10 @@ async fn bootstrap_preflights_managed_system_dns_before_any_download() {
         error.to_string().contains("system DNS endpoint overlaps"),
         "{error}"
     );
-    assert!(error.to_string().contains("second.json"), "{error}");
+    assert!(
+        error.to_string().contains("rule bootstrap second: "),
+        "{error}"
+    );
     assert!(!first.path.exists() && !second.path.exists());
     assert!(
         timeout(Duration::from_millis(50), listener.accept())
@@ -3203,7 +3211,10 @@ async fn existing_remote_cache_errors_and_local_aliases_redact_payloads() {
         error.contains("remote rule data failed validation"),
         "{error}"
     );
-    assert!(error.contains(path.to_str().unwrap()), "{error}");
+    assert!(
+        error.contains("rule source http://127.0.0.1:1/...#"),
+        "{error}"
+    );
     assert!(!error.contains("DOWNLOADED_SECRET"), "{error}");
     assert!(!error.contains("QUERY_SECRET"), "{error}");
 

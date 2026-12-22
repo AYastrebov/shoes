@@ -305,6 +305,7 @@ impl<'de> Deserialize<'de> for RuleConfig {
             }
             let mut source = serde_json::Map::new();
             for key in [
+                "name",
                 "path",
                 "url",
                 "format",

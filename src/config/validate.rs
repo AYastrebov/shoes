@@ -109,13 +109,7 @@ pub(super) fn create_server_configs_offline(
         let mut sources = crate::rule_set::remote_sources(&mut declared)?;
         sources.retain(|source| unchecked.contains(&source.path));
         for source in &sources {
-            // The origin only: paths and queries of list URLs can carry tokens.
-            let url = source.parsed_url()?.expect("remote source checked");
-            validated.unchecked_rule_sets.push(format!(
-                "{} from {}",
-                source.path.display(),
-                url.origin().ascii_serialization()
-            ));
+            validated.unchecked_rule_sets.push(source.label());
         }
         validate_rule_bootstrap(&declared, sources)?;
     }
@@ -625,7 +619,7 @@ pub(crate) fn validate_rule_bootstrap(
     )]);
     let mut resolved = Vec::with_capacity(sources.len());
     for source in sources {
-        let path = source.path.clone();
+        let label = source.label();
         let result = (|| {
             let download = source.download.as_ref().expect("remote source checked");
             if dns_names.contains(download.bootstrap_url.as_str()) {
@@ -659,10 +653,7 @@ pub(crate) fn validate_rule_bootstrap(
             source.map_chain(|chain| compiler::compile_chain(chain.hops, &clients, &pems, limits))
         })();
         resolved.push(result.map_err(|error| {
-            std::io::Error::new(
-                error.kind(),
-                format!("rule bootstrap {}: {error}", path.display()),
-            )
+            std::io::Error::new(error.kind(), format!("rule bootstrap {label}: {error}"))
         })?);
     }
     Ok((limits, resolved))

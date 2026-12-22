@@ -98,6 +98,46 @@ lease. Retained rules, downloads, and configuration reloads can continue in memo
 Identical declarations sharing a cache are deduplicated;
 conflicting declarations are rejected. Local-only file sources are unchanged.
 
+## Names in logs
+
+A source may carry a `name`: 1 to 64 ASCII letters, digits, `.`, `_` or `-`.
+
+```yaml
+- name: ads
+  url: https://example.net/ads.srs?token=...
+  download: {client_chain: direct, bootstrap_url: system}
+  action: block
+```
+
+Logs and errors
+call a source by its `name`, which makes a message readable. A name is printed as
+written, so it must not hold a secret. A name stands for one source: the same URL
+or path, `code`, `attributes` and `behavior`. Using it for two, or giving one
+source two names, is a configuration error. Repeating a source without its name
+is accepted.
+
+Without a name, a local source is called by its path. A remote one is called
+`scheme://host[:port]/...#<8 hex digits>`, because a token can be anywhere after
+the host. The digits begin the hash of the URL and decoding options that names a
+generated cache file, `<hash>.rules`; an explicit cache `path` does not change
+them.
+
+`<source>` below stands for that name:
+
+| Line | When |
+| --- | --- |
+| `rule bootstrap <source>: <error>` | A required download failed at startup or reload. Startup prints it after `Could not validate config files [..]: `, a reload after one of the [`Reload rejected` prefixes](/routing/clash-controller/#reload-status). `; no direct fallback` can follow the error. |
+| `rule source <source>: <error>` | The content or declaration of a source was refused. |
+| `Remote rules retained for <source>: <error>` | A periodic refresh failed; the previous rules stay. |
+| `Remote rules updated: <source>` / `Remote rules unchanged: <source>` | A periodic refresh succeeded. |
+| `Bootstrapping remote rules <source>` | A required download started. |
+| `Loaded rule source <source> (<format>, <n> bytes) in <time>` | A source was decoded. |
+| `Remote rule cache unavailable for <source>: <error>; fetching fresh rules` | A cached copy could not be used. |
+| `Remote rule cache not saved for <source>: <error>; validated rules remain available in memory` | Saving failed. |
+| `Not checked: content of remote rule set <source> (no cached copy)` | Printed by `check` and `--dry-run`. |
+
+## Formats and refresh
+
 `format` remains optional: explicit override, recognized SRS/MRS signature, URL
 pathname extension (ignoring query), then cache-path extension. All local decoders
 are supported; DAT still needs explicit format/code, and Mihomo YAML/text needs
@@ -117,11 +157,11 @@ creation, leases, or installation. A source without a cached copy, including eve
 memory-only source, is accepted on its declaration, and the output names it:
 
 ```text
-Not checked: content of remote rule set remote:<hash>.rules from https://example.net (no cached copy)
+Not checked: content of remote rule set https://example.net/...#1f0c9a3e (no cached copy)
 Configuration valid
 ```
 
-Only the URL's origin is printed. These checks still apply to such a source: the URL,
+The source is [named](#names-in-logs) as everywhere else. These checks still apply to such a source: the URL,
 `download` and `update_interval`; options that contradict a format named by
 `format` or an extension; and the bootstrap restrictions below, since a start
 without a cache must download it. Decoding, an empty list, the compilation budget

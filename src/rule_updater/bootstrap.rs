@@ -40,7 +40,10 @@ pub(crate) async fn prepare(
                             continue;
                         }
                         Err(error) => {
-                            log::warn!("Remote rule cache unavailable for {}: {error}; fetching fresh rules", source.path.display());
+                            log::warn!(
+                                "Remote rule cache unavailable for {}: {error}; fetching fresh rules",
+                                source.label()
+                            );
                         }
                     }
                 }
@@ -70,12 +73,12 @@ pub(crate) async fn prepare(
         result.map_err(|error: io::Error| {
             io::Error::new(
                 error.kind(),
-                format!("rule bootstrap {}: {error}", source.path.display()),
+                format!("rule bootstrap {}: {error}", source.label()),
             )
         })?;
     }
     for source in missing {
-        log::info!("Bootstrapping remote rules {}", source.path.display());
+        log::info!("Bootstrapping remote rules {}", source.label());
         let downloaded = download_source(
             &source,
             None,
@@ -91,7 +94,7 @@ pub(crate) async fn prepare(
                 error.kind(),
                 format!(
                     "rule bootstrap {}: {error}; no direct fallback",
-                    source.path.display()
+                    source.label()
                 ),
             )
         })?;

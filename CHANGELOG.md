@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Remote and local rule sources accept a `name`. Logs and errors call a source by it instead of an internal hash or cache path; an unnamed remote source is shown by its origin and a short hash, never by the rest of its URL. See [names in logs](https://shoes-rs.github.io/routing/remote-sources/#names-in-logs).
 - `--ready-fd FD` reports startup to a parent process: once the first start serves, shoes writes the byte `1` to this inherited pipe and closes it; a failed start closes it without the byte. Unix only. See [readiness notification](https://shoes-rs.github.io/operations/cli/#readiness-notification).
 - `global_settings.dns_https_records: suppress` answers every HTTPS and SVCB query that shoes handles with an empty successful response, for all names, without asking upstream. It overrides `fake_ip.https_records`. The default, `forward`, keeps the previous behavior. See [suppressing HTTPS and SVCB](https://shoes-rs.github.io/dns/configuration/#suppressing-https-and-svcb).
 - `type: fallback` client groups accept `close_on_failure: true`. Once a member's check fails and another member works, the group closes the TCP connections and UDP flows that use the failed member through it, also on a member it already left by returning to a better one. A return by itself closes nothing, and the default keeps connections open. See [closing connections of a failed member](https://shoes-rs.github.io/routing/clash-controller/#closing-connections-of-a-failed-member).
