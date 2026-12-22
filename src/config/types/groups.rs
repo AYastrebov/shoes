@@ -148,6 +148,9 @@ pub struct FallbackConfig {
     pub interval: u64,
     pub timeout: u64,
     pub lazy: bool,
+    /// Closes the connections through a member the group leaves because its check failed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub close_on_failure: bool,
 }
 
 impl From<UrlTestConfig> for FallbackConfig {
@@ -157,6 +160,7 @@ impl From<UrlTestConfig> for FallbackConfig {
             interval: config.interval,
             timeout: config.timeout,
             lazy: config.lazy,
+            close_on_failure: false,
         }
     }
 }
@@ -197,6 +201,7 @@ struct RawClientGroup {
     timeout: Option<u64>,
     tolerance: Option<u16>,
     lazy: Option<bool>,
+    close_on_failure: Option<bool>,
 }
 
 fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -252,6 +257,9 @@ impl TryFrom<RawClientGroup> for ClientConfigGroup {
         if kind != "url-test" && raw.tolerance.is_some() {
             return Err("tolerance requires type: url-test".into());
         }
+        if kind != "fallback" && raw.close_on_failure.is_some() {
+            return Err("close_on_failure requires type: fallback".into());
+        }
         let group_type = match kind {
             "round-robin" => GroupType::RoundRobin,
             "selector" => GroupType::Selector,
@@ -265,7 +273,10 @@ impl TryFrom<RawClientGroup> for ClientConfigGroup {
                 };
                 config.validate().map_err(|error| error.to_string())?;
                 if kind == "fallback" {
-                    GroupType::Fallback(config.into())
+                    GroupType::Fallback(FallbackConfig {
+                        close_on_failure: raw.close_on_failure.unwrap_or(false),
+                        ..config.into()
+                    })
                 } else {
                     GroupType::UrlTest(config)
                 }
@@ -400,6 +411,7 @@ mod group_type_tests {
         assert_eq!(
             group.group_type,
             GroupType::Fallback(FallbackConfig {
+                close_on_failure: false,
                 url: "http://probe.invalid/".into(),
                 interval: 300,
                 timeout: 5000,
@@ -445,6 +457,35 @@ mod group_type_tests {
             assert!(
                 configs.is_err() || crate::config::create_server_configs(configs.unwrap()).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn close_on_failure_belongs_to_fallback_groups_only() {
+        let base =
+            json!({"client_group":"g", "url":"http://probe.invalid/", "client_chains":["direct"]});
+        let mut fallback = base.clone();
+        fallback["type"] = json!("fallback");
+        fallback["close_on_failure"] = json!(true);
+        let group: ClientConfigGroup = serde_json::from_value(fallback).unwrap();
+        let encoded = serde_json::to_value(&group).unwrap();
+        assert_eq!(encoded["close_on_failure"], true);
+        for kind in ["round-robin", "selector", "url-test"] {
+            for value in [true, false] {
+                let mut raw = base.clone();
+                raw["type"] = json!(kind);
+                raw["close_on_failure"] = json!(value);
+                if kind != "url-test" {
+                    raw.as_object_mut().unwrap().remove("url");
+                }
+                let error = serde_json::from_value::<ClientConfigGroup>(raw).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("close_on_failure requires type: fallback"),
+                    "{kind}: {error}"
+                );
+            }
         }
     }
 

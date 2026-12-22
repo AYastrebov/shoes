@@ -3,6 +3,7 @@ pub mod connection_notes;
 #[cfg(all(test, debug_assertions))]
 pub(crate) mod connection_notes_allocation_tests;
 pub mod flows;
+pub mod interrupt;
 pub mod logs;
 pub(crate) mod probes;
 pub mod reload;

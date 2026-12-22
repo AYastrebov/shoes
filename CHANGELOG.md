@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `type: fallback` client groups accept `close_on_failure: true`. When the group leaves a member because its check failed, it closes the TCP connections and UDP flows that use that member through this group. Returning to a recovered member closes nothing, and the default keeps connections open. See [closing connections of a failed member](https://shoes-rs.github.io/routing/clash-controller/#closing-connections-of-a-failed-member).
 - `check` and `--dry-run` now accept remote rule sets that have no cached copy, including all memory-only ones, instead of failing. They validate what the declaration allows, including the startup download restrictions, and print that the content was not checked. Start and reload are unchanged. See [remote rule sources](https://shoes-rs.github.io/routing/remote-sources/).
 - The Clash API's `/configs` has a `shoesReload` object: which configuration files are accepted, by SHA-256, and whether the latest reload was refused, with its stage and kind of failure. See [reload status](https://shoes-rs.github.io/routing/clash-controller/#reload-status).
 - Builds from the `awg-manager` branch report their own version, `X.Y.Z-awgm.N`, currently `0.3.8-awgm.1`, in `shoes -V` and in the Clash API `/version` endpoint, so they can be told apart from upstream releases. Under semantic versioning this is a prerelease that sorts before `X.Y.Z`; compare `N` separately.

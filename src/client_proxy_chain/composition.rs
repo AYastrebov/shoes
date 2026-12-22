@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{GlobalLimits, GroupType, ResolvedClientHop};
+use crate::control::interrupt::Interrupt;
 use crate::control::selection::{Choices, SelectionView};
 use crate::option_util::OneOrSome;
 use crate::tcp::proxy_connector_impl::ProxyConnectorImpl;
@@ -140,8 +141,13 @@ impl Composition {
             udp_flow: udp,
         };
         let mut leaves = Vec::new();
-        self.root.select(udp, &selection, &mut leaves)?;
-        Ok(pinned(&leaves))
+        let mut interrupt = None;
+        self.root
+            .select(udp, &selection, &mut leaves, &mut interrupt)?;
+        Ok(SelectedPath {
+            interrupt: interrupt.map(Arc::new),
+            ..pinned(&leaves)
+        })
     }
 
     pub(super) fn supports_udp(&self) -> bool {
@@ -313,6 +319,7 @@ fn pinned(leaves: &[SelectedLeaf<'_>]) -> SelectedPath {
         shared_groups,
         initial: leaves[0].leaf.initial.as_ref().unwrap().clone(),
         subsequent: subsequent_hops,
+        interrupt: None,
     }
 }
 
@@ -448,6 +455,7 @@ impl Node {
         require_udp: bool,
         selection: &Selection<'_>,
         leaves: &mut Vec<SelectedLeaf<'a>>,
+        interrupt: &mut Option<Interrupt>,
     ) -> io::Result<()> {
         match self {
             Self::Client(leaf) => {
@@ -464,7 +472,12 @@ impl Node {
                     return Err(unsupported());
                 }
                 for (index, node) in nodes.iter().enumerate() {
-                    node.select(require_udp && index + 1 == nodes.len(), selection, leaves)?;
+                    node.select(
+                        require_udp && index + 1 == nodes.len(),
+                        selection,
+                        leaves,
+                        interrupt,
+                    )?;
                 }
             }
             Self::Choice {
@@ -509,7 +522,7 @@ impl Node {
                                 .0
                                 .get(name)
                                 .ok_or_else(unsupported)?
-                                .choose(&names, selection.udp_flow)
+                                .choose_for(&names, selection.udp_flow, interrupt)
                                 .ok_or_else(unsupported)?;
                             eligible
                                 .into_iter()
@@ -525,7 +538,7 @@ impl Node {
                     }
                 };
                 let start = leaves.len();
-                members[selected].select(require_udp, selection, leaves)?;
+                members[selected].select(require_udp, selection, leaves, interrupt)?;
                 if !name.is_empty() {
                     // A choice occurrence reports its ancestry on its first tracked hop only.
                     // Separate occurrences retain their names, even with identical paths.
@@ -1404,5 +1417,56 @@ mod tests {
         );
         assert!(!pinned.is_direct_only());
         assert_eq!(proxy.proxy_location().to_string(), "192.0.2.1:80");
+    }
+
+    #[tokio::test]
+    async fn a_dial_through_a_dropped_fallback_member_is_abandoned() {
+        // The member's server accepts and never answers the handshake.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = silent.local_addr().unwrap().to_string();
+        let member = |name: &str| json!({"client_group":name,"client_chain":{"address":address,"protocol":{"type":"socks"}}});
+        let (chain, catalog) = build(
+            json!([
+                member("first"),
+                member("second"),
+                {"client_group":"out","type":"fallback","close_on_failure":true,
+                 "url":"http://probe.invalid/",
+                 "client_chains":[{"chain":["first"]},{"chain":["second"]}]}
+            ]),
+            json!("out"),
+        );
+        let mut owner = crate::control::selection::SelectionOwner::new(None).unwrap();
+        owner.activate(catalog.selection.clone()).unwrap();
+        let record = |name: &str, delay| {
+            catalog
+                .selection
+                .automatic
+                .record(name, "http://probe.invalid/", delay);
+        };
+        record("first", Some(10));
+        record("second", Some(10));
+        let resolver: Arc<dyn crate::resolver::Resolver> =
+            Arc::new(crate::resolver::NativeResolver::new());
+        let target = crate::address::ResolvedLocation::new(
+            crate::address::NetLocation::from_str("192.0.2.9:80", None).unwrap(),
+        );
+        let dial = chain.connect_tcp(target, &resolver);
+        let fail = async {
+            let _accepted = silent.accept().await.unwrap();
+            record("first", None);
+            std::future::pending::<()>().await
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                result = dial => result,
+                _ = fail => unreachable!(),
+            }
+        })
+        .await
+        .expect("the dial outlived the switch");
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
     }
 }

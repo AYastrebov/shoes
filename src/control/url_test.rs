@@ -1,9 +1,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use tokio::time::Instant;
+
+use super::interrupt::{Interrupt, Routes};
+use crate::atomic::AtomicU64;
 
 use crate::config::{FallbackConfig, UrlTestConfig};
 
@@ -58,7 +63,12 @@ pub struct AutomaticGroup {
     ordered: bool,
     pub members: Vec<String>,
     state: Mutex<State>,
+    /// Present with `close_on_failure`.
+    routes: Option<RwLock<Arc<Mutex<Routes>>>>,
+    instance: u64,
 }
+
+static INSTANCES: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Default)]
 pub struct AutomaticGroups(pub BTreeMap<String, AutomaticGroup>);
@@ -79,7 +89,34 @@ impl AutomaticGroups {
         config: FallbackConfig,
         members: Vec<String>,
     ) -> io::Result<()> {
-        self.insert_group(name, config.into(), true, members)
+        let close = config.close_on_failure;
+        self.insert_group(name.clone(), config.into(), true, members)?;
+        if close && let Some(group) = self.0.get_mut(&name) {
+            group.routes = Some(Default::default());
+        }
+        Ok(())
+    }
+
+    /// Lets this generation's checks decide what closes.
+    pub(crate) fn publish(&self) {
+        for group in self.0.values() {
+            if let Some(routes) = &group.routes {
+                routes.read().lock().publish(group.instance);
+            }
+        }
+    }
+
+    /// Takes over the connections that the previous generation's groups watch.
+    pub(crate) fn adopt(&self, previous: &Self) {
+        for (name, group) in &self.0 {
+            if let Some(routes) = &group.routes
+                && let Some(old) = previous.0.get(name).and_then(|old| old.routes.as_ref())
+            {
+                // The guard ends here: both may be the same group.
+                let shared = old.read().clone();
+                *routes.write() = shared;
+            }
+        }
     }
 
     fn insert_group(
@@ -106,6 +143,8 @@ impl AutomaticGroups {
                 ordered,
                 members,
                 state: Mutex::default(),
+                routes: None,
+                instance: INSTANCES.fetch_add(1, Ordering::Relaxed),
             },
         );
         Ok(())
@@ -115,13 +154,8 @@ impl AutomaticGroups {
     pub fn record(&self, member: &str, url: &str, delay: Option<u16>) {
         for group in self.0.values() {
             if group.config.url == url && group.members.iter().any(|name| name == member) {
-                group.state.lock().samples.insert(
-                    member.into(),
-                    Sample {
-                        at: Instant::now(),
-                        delay,
-                    },
-                );
+                let revision = group.revision();
+                group.record_if_current(member, revision, delay);
             }
         }
     }
@@ -164,13 +198,26 @@ impl AutomaticGroup {
 
     pub(crate) fn record_if_current(&self, member: &str, revision: u64, delay: Option<u16>) {
         let mut state = self.state.lock();
-        if state.revision == revision {
-            state.samples.insert(
+        if state.revision != revision {
+            return;
+        }
+        let first = state
+            .samples
+            .insert(
                 member.into(),
                 Sample {
                     at: Instant::now(),
                     delay,
                 },
+            )
+            .is_none();
+        if let Some(routes) = &self.routes {
+            routes.read().lock().checked(
+                self.instance,
+                member,
+                first,
+                &|name| healthy(&state, name),
+                &|name| failed(&state, name),
             );
         }
     }
@@ -186,6 +233,53 @@ impl AutomaticGroup {
         let selected = self.select_member(&state, eligible, udp, now);
         state.incumbent[usize::from(udp)] = selected.clone();
         selected
+    }
+
+    /// Chooses for a connection, which a group with `close_on_failure` then holds.
+    pub(crate) fn choose_for(
+        &self,
+        eligible: &HashSet<&str>,
+        udp: bool,
+        interrupt: &mut Option<Interrupt>,
+    ) -> Option<String> {
+        let Some(routes) = &self.routes else {
+            return self.choose(eligible, udp);
+        };
+        let order: Vec<String> = self
+            .members
+            .iter()
+            .filter(|name| eligible.contains(name.as_str()))
+            .cloned()
+            .collect();
+        // One lock covers the choice and the hold, so no switch can fall between.
+        let mut state = self.state.lock();
+        let routes = routes.read().clone();
+        // With no working member the choice stays where the group last moved it.
+        let stay = if order.iter().any(|name| healthy(&state, name)) {
+            None
+        } else {
+            routes
+                .lock()
+                .current(&order)
+                .filter(|name| failed(&state, name))
+                .map(str::to_owned)
+        };
+        let selected =
+            stay.or_else(|| self.select_member(&state, eligible, udp, Instant::now()))?;
+        state.incumbent[usize::from(udp)] = Some(selected.clone());
+        if !is_background() {
+            let interrupt = interrupt.get_or_insert_with(Default::default);
+            let hold = Routes::hold(
+                &routes,
+                self.instance,
+                order,
+                &selected,
+                interrupt.token.clone(),
+                &|name| failed(&state, name),
+            );
+            interrupt.holds.push(hold);
+        }
+        Some(selected)
     }
 
     pub(crate) fn peek(&self, eligible: &HashSet<&str>, udp: bool) -> Option<String> {
@@ -277,6 +371,11 @@ impl AutomaticGroup {
 
     pub fn due_members(&self, now: Instant) -> Option<std::ops::Range<usize>> {
         let mut state = self.state.lock();
+        // Open connections that a failure would close keep a lazy group checking.
+        let in_use = self
+            .routes
+            .as_ref()
+            .is_some_and(|routes| routes.read().lock().in_use());
         let interval = Duration::from_secs(self.config.interval);
         if let Some(last_check) = state.last_check {
             let elapsed = now.duration_since(last_check);
@@ -288,7 +387,7 @@ impl AutomaticGroup {
                 let idle = state
                     .last_touch
                     .is_none_or(|touch| now.duration_since(touch) >= interval);
-                if self.config.lazy && idle {
+                if self.config.lazy && idle && !in_use {
                     return None;
                 }
             }
@@ -301,6 +400,20 @@ impl AutomaticGroup {
     pub fn cancel_check(&self) {
         self.state.lock().last_check = None;
     }
+}
+
+fn healthy(state: &State, member: &str) -> bool {
+    state
+        .samples
+        .get(member)
+        .is_some_and(|sample| sample.delay.is_some())
+}
+
+fn failed(state: &State, member: &str) -> bool {
+    state
+        .samples
+        .get(member)
+        .is_some_and(|sample| sample.delay.is_none())
 }
 
 #[cfg(test)]
@@ -428,6 +541,7 @@ mod tests {
                     interval: 10,
                     timeout: 1000,
                     lazy: true,
+                    close_on_failure: false,
                 },
                 vec!["a".into(), "b".into(), "c".into()],
             )
@@ -480,6 +594,7 @@ mod tests {
                     interval: 10,
                     timeout: 1000,
                     lazy: true,
+                    close_on_failure: false,
                 },
                 vec!["a".into(), "b".into()],
             )
@@ -498,6 +613,150 @@ mod tests {
         // An old failure still counts too.
         tokio::time::advance(Duration::from_secs(60)).await;
         assert_eq!(group.choose(&both, false).as_deref(), Some("b"));
+    }
+
+    fn closing_group(members: &[&str]) -> AutomaticGroups {
+        let mut groups = AutomaticGroups::default();
+        groups
+            .insert_fallback(
+                "backup".into(),
+                FallbackConfig {
+                    url: "http://probe.invalid/".into(),
+                    interval: 10,
+                    timeout: 1000,
+                    lazy: true,
+                    close_on_failure: true,
+                },
+                members.iter().map(|name| name.to_string()).collect(),
+            )
+            .unwrap();
+        groups
+    }
+
+    /// One connection's choice, and the token that closes it.
+    fn connect(groups: &AutomaticGroups, eligible: &[&str], udp: bool) -> (String, Interrupt) {
+        let mut interrupt = None;
+        let member = groups.0["backup"]
+            .choose_for(&eligible.iter().copied().collect(), udp, &mut interrupt)
+            .unwrap();
+        (member, interrupt.unwrap())
+    }
+
+    fn check(groups: &AutomaticGroups, member: &str, works: bool) {
+        groups.record(member, "http://probe.invalid/", works.then_some(5));
+    }
+
+    #[test]
+    fn leaving_a_failed_member_closes_its_connections_and_returning_closes_nothing() {
+        let groups = closing_group(&["a", "b", "c"]);
+        let all = ["a", "b", "c"];
+        for member in all {
+            check(&groups, member, true);
+        }
+        let (member, first) = connect(&groups, &all, false);
+        assert_eq!(member, "a");
+        let (_, datagrams) = connect(&groups, &all, true);
+        check(&groups, "a", true);
+        check(&groups, "c", false);
+        assert!(!first.token.is_cancelled());
+        check(&groups, "a", false);
+        assert!(first.token.is_cancelled() && datagrams.token.is_cancelled());
+        let (member, second) = connect(&groups, &all, false);
+        assert_eq!(member, "b");
+        check(&groups, "a", true);
+        assert!(!second.token.is_cancelled(), "a return closes nothing");
+        assert_eq!(connect(&groups, &all, false).0, "a");
+        check(&groups, "b", false);
+        assert!(!second.token.is_cancelled(), "the group had already left b");
+    }
+
+    #[test]
+    fn nothing_closes_while_every_member_is_down() {
+        let groups = closing_group(&["a", "b"]);
+        let all = ["a", "b"];
+        check(&groups, "a", true);
+        check(&groups, "b", false);
+        let (_, held) = connect(&groups, &all, false);
+        check(&groups, "a", false);
+        check(&groups, "b", false);
+        assert!(!held.token.is_cancelled());
+        // The choice leaves "a" only now, because "b" works again.
+        check(&groups, "b", true);
+        assert!(held.token.is_cancelled());
+
+        // After a switch no connection asked about, all members fail. New
+        // connections stay where the group went, so they close nothing there.
+        check(&groups, "a", true);
+        let (_, old) = connect(&groups, &all, false);
+        check(&groups, "a", false);
+        assert!(old.token.is_cancelled());
+        let (member, on_b) = connect(&groups, &all, false);
+        assert_eq!(member, "b");
+        check(&groups, "b", false);
+        assert_eq!(connect(&groups, &all, false).0, "b");
+        assert!(!on_b.token.is_cancelled());
+    }
+
+    #[test]
+    fn a_member_passed_over_before_its_first_result_still_closes() {
+        let groups = closing_group(&["a", "b"]);
+        let all = ["a", "b"];
+        let (member, early) = connect(&groups, &all, false);
+        assert_eq!(member, "a");
+        check(&groups, "b", true);
+        assert!(!early.token.is_cancelled());
+        check(&groups, "a", false);
+        assert!(early.token.is_cancelled());
+    }
+
+    #[test]
+    fn udp_stays_when_no_working_member_can_carry_it() {
+        let groups = closing_group(&["a", "tcp-only"]);
+        check(&groups, "a", true);
+        check(&groups, "tcp-only", true);
+        let (_, stream) = connect(&groups, &["a", "tcp-only"], false);
+        let (_, datagrams) = connect(&groups, &["a"], true);
+        check(&groups, "a", false);
+        assert!(stream.token.is_cancelled());
+        assert!(!datagrams.token.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lazy_group_keeps_checking_while_it_holds_connections() {
+        let groups = closing_group(&["a", "b"]);
+        let group = &groups.0["backup"];
+        assert!(group.due_members(Instant::now()).is_some());
+        let held = connect(&groups, &["a", "b"], false).1;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(group.due_members(Instant::now()).is_some());
+        drop(held);
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(group.due_members(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_reload_keeps_watching_older_connections() {
+        let old = closing_group(&["a", "b"]);
+        old.publish();
+        check(&old, "a", true);
+        let all = ["a", "b"];
+        let (_, held) = connect(&old, &all, false);
+
+        // A candidate that is never published changes nothing.
+        closing_group(&["a", "b"]).adopt(&old);
+        check(&old, "b", true);
+        let new = closing_group(&["a", "b"]);
+        new.adopt(&old);
+        new.publish();
+        // A session that outlived the reload still asks the retired group.
+        check(&old, "a", false);
+        let (member, late) = connect(&old, &all, false);
+        assert_eq!(member, "b");
+        assert!(!held.token.is_cancelled() && !late.token.is_cancelled());
+        check(&new, "b", true);
+        check(&new, "a", false);
+        assert!(held.token.is_cancelled());
+        assert!(!late.token.is_cancelled());
     }
 
     #[test]

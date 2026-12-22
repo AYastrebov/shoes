@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::catalog::RuleDescription;
 use super::connection_notes::{ConnectionNotes, MAX_FLOWS, Note};
+use super::interrupt::Interrupt;
 use crate::address::{NetLocation, ResolvedLocation};
 
 #[derive(Debug, Default)]
@@ -50,6 +51,8 @@ pub struct FlowInfo {
     pub sniff_protocol: Option<crate::rules::Protocol>,
     pub fake_dns: bool,
     pub notes: Option<Arc<ConnectionNotes>>,
+    /// Set when a fallback group may close this connection.
+    pub interrupt: Option<Arc<Interrupt>>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -75,7 +78,7 @@ pub struct FlowMetadata {
     pub shoes_original_destination: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FlowEntry {
     pub id: String,
     pub generation: u64,
@@ -135,6 +138,22 @@ pub struct FlowRegistry {
 pub struct FlowGuard {
     registry: Arc<FlowRegistry>,
     pub entry: Arc<FlowEntry>,
+    /// Keeps the fallback groups watching for as long as the connection lives.
+    _interrupt: Option<Arc<Interrupt>>,
+}
+
+impl FlowGuard {
+    /// A connection that no list reports but a fallback group may close.
+    pub(crate) fn unlisted(interrupt: Arc<Interrupt>) -> Self {
+        Self {
+            registry: Arc::default(),
+            entry: Arc::new(FlowEntry {
+                cancel: interrupt.token.clone(),
+                ..Default::default()
+            }),
+            _interrupt: Some(interrupt),
+        }
+    }
 }
 
 impl FlowContext {
@@ -218,7 +237,10 @@ impl FlowContext {
             rule: rule.label.clone(),
             rule_payload: format!("{} ({}): {}", self.inbound, self.scope, rule.payload),
             counters: FlowCounters::default(),
-            cancel: CancellationToken::new(),
+            cancel: info
+                .interrupt
+                .as_ref()
+                .map_or_else(CancellationToken::new, |interrupt| interrupt.token.clone()),
             notes: info.notes,
         });
         self.registry
@@ -229,6 +251,7 @@ impl FlowContext {
         FlowGuard {
             registry: self.registry.clone(),
             entry,
+            _interrupt: info.interrupt,
         }
     }
 }

@@ -23,6 +23,7 @@ use crate::async_stream::AsyncMessageStream;
 use crate::control::catalog::{MemberOrigin, RuleDescription};
 use crate::control::connection_notes::{self, Phase};
 use crate::control::flows::{FlowContext, FlowGuard, FlowInfo};
+use crate::control::interrupt::Interrupt;
 use crate::resolver::Resolver;
 use crate::tcp::carrier_dialer::{CarrierDialer, QuicCarrier, RouteKey};
 use crate::tcp::proxy_connector::ProxyConnector;
@@ -97,6 +98,7 @@ struct SelectedPath {
     origins: Vec<Option<MemberOrigin>>,
     // Leading groups per origin omitted only from reporting; policy ancestry stays intact.
     shared_groups: Vec<usize>,
+    interrupt: Option<Arc<Interrupt>>,
 }
 
 impl std::fmt::Debug for ClientProxyChain {
@@ -172,6 +174,7 @@ impl ClientProxyChain {
                 subsequent: subsequent.into_iter().map(Arc::from).collect(),
                 shared_groups: vec![0; origins.len()],
                 origins,
+                interrupt: None,
             }),
         }
     }
@@ -258,8 +261,11 @@ impl ClientProxyChain {
         remote_location: ResolvedLocation,
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<TcpClientSetupResult> {
-        self.connect_tcp_observed(remote_location, resolver, None)
-            .await
+        let (mut result, interrupt) = self
+            .connect_tcp_observed(remote_location, resolver, None)
+            .await?;
+        result.client_stream = closable(result.client_stream, interrupt);
+        Ok(result)
     }
 
     pub(crate) async fn connect_tcp_pinned(
@@ -268,7 +274,7 @@ impl ClientProxyChain {
         resolver: &Arc<dyn Resolver>,
     ) -> std::io::Result<TcpClientSetupResult> {
         let path = self.select(false)?;
-        path.with_route_activity(async {
+        let dial = path.with_route_activity(async {
             let mut route = path.selected_route(resolver);
             let initial = match route.initial.as_deref() {
                 Some(InitialHopEntry::Proxy { proxy, .. }) => Some(proxy.as_ref()),
@@ -295,8 +301,10 @@ impl ClientProxyChain {
                 extra_attempts: tokio::sync::Semaphore::new(route.subsequent.len()),
             }));
             route.connect(target).await
-        })
-        .await
+        });
+        let mut result = unless_interrupted(path.interrupt.as_deref(), dial).await?;
+        result.client_stream = closable(result.client_stream, path.interrupt.clone());
+        Ok(result)
     }
 
     async fn connect_tcp_observed(
@@ -304,13 +312,14 @@ impl ClientProxyChain {
         target: ResolvedLocation,
         resolver: &Arc<dyn Resolver>,
         names: Option<&mut Vec<String>>,
-    ) -> std::io::Result<TcpClientSetupResult> {
+    ) -> std::io::Result<(TcpClientSetupResult, Option<Arc<Interrupt>>)> {
         let path = self.select(false)?;
         if let Some(names) = names {
             *names = path.route_names();
         }
-        path.with_route_activity(path.connect_tcp(target, resolver))
-            .await
+        let dial = path.with_route_activity(path.connect_tcp(target, resolver));
+        let result = unless_interrupted(path.interrupt.as_deref(), dial).await?;
+        Ok((result, path.interrupt.clone()))
     }
 
     pub async fn connect_udp_bidirectional(
@@ -318,7 +327,14 @@ impl ClientProxyChain {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
     ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
-        self.connect_udp_observed(resolver, target, None).await
+        let (stream, interrupt) = self.connect_udp_observed(resolver, target, None).await?;
+        Ok(match interrupt {
+            Some(interrupt) => Box::new(crate::control::tracked_stream::TrackedMessageStream::new(
+                stream,
+                FlowGuard::unlisted(interrupt),
+            )),
+            None => stream,
+        })
     }
 
     async fn connect_udp_observed(
@@ -326,13 +342,14 @@ impl ClientProxyChain {
         resolver: &Arc<dyn Resolver>,
         target: ResolvedLocation,
         names: Option<&mut Vec<String>>,
-    ) -> std::io::Result<Box<dyn AsyncMessageStream>> {
+    ) -> std::io::Result<(Box<dyn AsyncMessageStream>, Option<Arc<Interrupt>>)> {
         let path = self.select(true)?;
         if let Some(names) = names {
             *names = path.route_names();
         }
-        path.with_route_activity(path.connect_udp(resolver, target))
-            .await
+        let dial = path.with_route_activity(path.connect_udp(resolver, target));
+        let stream = unless_interrupted(path.interrupt.as_deref(), dial).await?;
+        Ok((stream, path.interrupt.clone()))
     }
 }
 
@@ -732,6 +749,34 @@ impl CarrierDialer for PrefixDialer {
     }
 }
 
+/// Abandons setup when a fallback group drops the member being dialed.
+async fn unless_interrupted<T>(
+    interrupt: Option<&Interrupt>,
+    setup: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    let Some(interrupt) = interrupt else {
+        return setup.await;
+    };
+    tokio::select! {
+        biased;
+        _ = interrupt.token.cancelled() => Err(crate::control::tracked_stream::cancelled()),
+        result = setup => result,
+    }
+}
+
+fn closable(
+    stream: Box<dyn crate::async_stream::AsyncStream>,
+    interrupt: Option<Arc<Interrupt>>,
+) -> Box<dyn crate::async_stream::AsyncStream> {
+    match interrupt {
+        Some(interrupt) => Box::new(crate::control::tracked_stream::TrackedStream::new(
+            stream,
+            FlowGuard::unlisted(interrupt),
+        )),
+        None => stream,
+    }
+}
+
 /// A group of proxy chains for round-robin selection.
 pub struct ClientChainGroup {
     description: Option<Arc<RuleDescription>>,
@@ -811,9 +856,10 @@ impl ClientChainGroup {
         }
         let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial);
         let mut path = Vec::new();
-        let mut result = chain
+        let (mut result, interrupt) = chain
             .connect_tcp_observed(remote_location.clone(), &resolver, Some(&mut path))
             .await?;
+        let info = FlowInfo { interrupt, ..info };
         if let Some(notes) = &info.notes {
             notes.event(
                 Phase::Setup,
@@ -859,9 +905,10 @@ impl ClientChainGroup {
         }
         let resolver = connection_notes::resolver(resolver, info.notes.as_ref(), Phase::Dial);
         let mut path = Vec::new();
-        let stream = chain
+        let (stream, interrupt) = chain
             .connect_udp_observed(&resolver, target.clone(), Some(&mut path))
             .await?;
+        let info = FlowInfo { interrupt, ..info };
         if let Some(notes) = &info.notes {
             notes.event(Phase::Setup, format_args!("outbound ready"));
         }

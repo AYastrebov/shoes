@@ -207,6 +207,7 @@ complete file.
   interval: 300       # seconds, 1..86400
   timeout: 5000       # milliseconds, 1..60000, no longer than interval
   lazy: true
+  close_on_failure: false
   client_chains:
     - chain:
         - name: primary
@@ -236,8 +237,30 @@ controller. Only the choice differs:
 
 Expect failover within about `interval + timeout`, or `timeout` plus a second when
 a connection through the group fails first. Open connections stay on the member they
-started on, both after a failure and after the preferred member returns. An HTTP
-check does not show that UDP works.
+started on, both after a failure and after the preferred member returns, unless
+`close_on_failure` is set. An HTTP check does not show that UDP works.
+
+#### Closing connections of a failed member
+
+With `close_on_failure: true`, leaving a member because its check failed closes
+the TCP connections and UDP flows that go through that member by way of this group,
+so applications reconnect through the next one instead of waiting on a dead path.
+A connection still being set up through it fails. Returning to a recovered earlier
+member closes nothing, and neither does losing every member while the choice stays.
+
+- Connections that reach the same member through another group or rule stay open.
+  This includes a `fallback` group without the option.
+- With nested groups and multi-hop paths, a connection belongs to each
+  `fallback` group with the option that chose part of its path, and any of them can close it.
+- A group that already returned to a better-ranked member does not close the
+  connections left on the previous one if that member fails later.
+- A reload keeps watching open connections by group and member name. Connections
+  stay open if their group or member is gone, or the group no longer has the option.
+- A `lazy` group keeps checking while it has such connections open.
+
+The option is accepted only on `fallback` groups. It differs from sing-box's
+`interrupt_exist_connections`, which also closes connections when the group
+switches between working members.
 
 ## Persistence
 

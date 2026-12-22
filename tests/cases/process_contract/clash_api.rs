@@ -1,5 +1,7 @@
 use super::{Process, available_address, reserve_address};
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -8,7 +10,7 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -2234,4 +2236,245 @@ async fn layered_and_multiplexed_tcp_counts_payload_and_cancels_only_one_stream(
         assert!(client.exit().await.success());
         assert!(server.exit().await.success());
     }
+}
+
+/// Forwards to a fallback member's server. Stalled, it holds new connections
+/// without answering, so checks time out while the open ones keep working: only
+/// shoes itself can then close them.
+async fn member_relay(target: SocketAddr) -> (SocketAddr, Arc<AtomicBool>, AbortOnDropHandle<()>) {
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let address = SocketAddr::from(([127, 0, 0, 1], listener.local_addr().unwrap().port()));
+    let stalled = Arc::new(AtomicBool::new(false));
+    let flag = stalled.clone();
+    let task = tokio::spawn(async move {
+        let mut sessions = tokio::task::JoinSet::new();
+        let mut held = Vec::new();
+        loop {
+            let (mut inbound, _) = listener.accept().await.unwrap();
+            if flag.load(Ordering::SeqCst) {
+                held.push(inbound);
+                continue;
+            }
+            sessions.spawn(async move {
+                let mut outbound = TcpStream::connect(target).await?;
+                tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await
+            });
+        }
+    });
+    (address, stalled, AbortOnDropHandle::new(task))
+}
+
+async fn assert_closed(stream: &mut TcpStream) {
+    let mut bytes = [0; 16];
+    let result = timeout(Duration::from_secs(10), stream.read(&mut bytes))
+        .await
+        .expect("connection stayed open on a failed member");
+    assert!(!matches!(result, Ok(count) if count > 0), "{result:?}");
+}
+
+#[tokio::test]
+async fn fallback_closes_connections_of_a_failed_member_and_no_others() {
+    use shoes_test_support::socks5::Socks5UdpAssociation;
+    use shoes_test_support::test_fixture::TEST_UUID;
+
+    let (east_probe, _east) = egress(b'E').await;
+    let (west_probe, _west) = egress(b'W').await;
+    let server = |port: u16, probe: Option<SocketAddr>| {
+        let mut rules = Vec::new();
+        if let Some(probe) = probe {
+            rules.push(json!({"mask":"192.0.2.100/32", "action":"allow",
+                "client_chain":{"address":probe.to_string(), "protocol":{"type":"socks"}}}));
+        }
+        rules.push(json!({"mask":"0.0.0.0/0", "action":"allow", "client_chain":"direct"}));
+        json!({"address":format!("0.0.0.0:{port}"),
+            "protocol":{"type":"vless", "user_id":TEST_UUID}, "rules":rules})
+    };
+    let ports: Vec<_> = (0..7).map(|_| reserve_address()).collect();
+    let [east, west, hop, api_address, closing, keeping, plain] =
+        std::array::from_fn(|index| ports[index].1);
+    let (east_relay, east_stalled, _east_relay) =
+        member_relay(([127, 0, 0, 1], east.port()).into()).await;
+    let (west_relay, west_stalled, _west_relay) =
+        member_relay(([127, 0, 0, 1], west.port()).into()).await;
+    let node = |name: &str, address: SocketAddr| {
+        json!({"client_group":name, "client_chain":{
+            "address":address.to_string(), "protocol":{"type":"vless", "user_id":TEST_UUID}}})
+    };
+    // Both groups reach "east" through two hops; only one closes connections.
+    let group = |name: &str, suffix: &str, close: bool| {
+        let mut group = json!({"client_group":name, "type":"fallback",
+        "url":"http://192.0.2.100/", "interval":1, "timeout":500, "lazy":false,
+        "client_chains":[
+            {"name":format!("east{suffix}"), "chain":["hop-node", "east-node"]},
+            {"name":format!("west{suffix}"), "chain":["west-node"]}
+        ]});
+        if close {
+            group["close_on_failure"] = json!(true);
+        }
+        group
+    };
+    let entry = |address: SocketAddr, chain: &str| {
+        json!({"address":format!("0.0.0.0:{}", address.port()),
+            "protocol":{"type":"socks", "udp_enabled":true},
+            "rules":[{"mask":"0.0.0.0/0", "action":"allow", "client_chain":chain}]})
+    };
+    let config = json!([
+        {"clash_api_address":format!("0.0.0.0:{}", api_address.port()), "secret":SECRET},
+        server(east.port(), Some(east_probe)),
+        server(west.port(), Some(west_probe)),
+        server(hop.port(), None),
+        node("east-node", east_relay),
+        node("west-node", west_relay),
+        node("hop-node", ([127, 0, 0, 1], hop.port()).into()),
+        group("closing", "", true),
+        group("keeping", "-kept", false),
+        entry(closing, "closing"),
+        entry(keeping, "keeping"),
+        entry(plain, "east-node"),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    std::fs::write(&path, config.to_string()).unwrap();
+    drop(ports);
+    let mut process = Process::start(&path, &["--no-reload"]);
+    process.wait_for("Servers ready").await;
+
+    let now = |group: &'static str, member: &'static str| async move {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let proxy = api(
+                    api_address,
+                    "GET",
+                    &format!("/proxies/{group}"),
+                    Value::Null,
+                )
+                .await
+                .1;
+                if proxy["now"] == member {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{group} never chose {member}"));
+    };
+    let checked = |member: &'static str, works: bool| async move {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let proxy = api(
+                    api_address,
+                    "GET",
+                    &format!("/proxies/{member}"),
+                    Value::Null,
+                )
+                .await
+                .1;
+                if proxy["history"]
+                    .as_array()
+                    .and_then(|history| history.last())
+                    .is_some_and(|last| (last["delay"] != 0) == works)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{member} never reported working={works}"));
+    };
+    let echo = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let echo_address = SocketAddr::from(([127, 0, 0, 1], echo.local_addr().unwrap().port()));
+    let _echo = AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut packet = [0; 512];
+        loop {
+            let (length, peer) = echo.recv_from(&mut packet).await.unwrap();
+            echo.send_to(&packet[..length], peer).await.unwrap();
+        }
+    }));
+    // The member each UDP flow of the closing group goes through.
+    let udp_routes = || async {
+        api(api_address, "GET", "/connections", Value::Null).await.1["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            // The servers in the same process list their own flows too.
+            .filter(|connection| connection["metadata"]["network"] == "udp")
+            .map(|connection| connection["chains"].to_string())
+            .filter(|chains| chains.contains("\"closing\""))
+            .collect::<Vec<_>>()
+    };
+    let through = |routes: Vec<String>, node: &str| {
+        assert!(
+            routes.len() == 1 && routes[0].contains(node),
+            "{node}: {routes:?}"
+        );
+    };
+
+    checked("east", true).await;
+    checked("west", true).await;
+    now("closing", "east").await;
+    let mut opened = flow(closing, b'E').await;
+    let mut kept = flow(keeping, b'E').await;
+    let mut direct = flow(plain, b'E').await;
+
+    // A reload replaces the groups; the connection above must stay watched.
+    process.signal(libc::SIGHUP);
+    process.wait_for("Servers ready").await;
+    checked("east", true).await;
+    checked("west", true).await;
+    check_flow(&mut opened, b'E').await;
+    let datagrams = Socks5UdpAssociation::connect("127.0.0.1", closing.port())
+        .await
+        .unwrap();
+    assert_eq!(
+        datagrams.send_to(echo_address, b"one").await.unwrap(),
+        b"one"
+    );
+    through(udp_routes().await, "east-node");
+
+    east_stalled.store(true, Ordering::SeqCst);
+    // Chosen before the check has failed, so it must not outlive the switch.
+    let mut racing = TcpStream::connect(("127.0.0.1", closing.port()))
+        .await
+        .unwrap();
+    racing.write_all(&[5, 1, 0]).await.unwrap();
+    racing.read_exact(&mut [0; 2]).await.unwrap();
+    racing
+        .write_all(&[5, 1, 0, 1, 192, 0, 2, 100, 0, 80])
+        .await
+        .unwrap();
+    assert_closed(&mut opened).await;
+    let mut reply = Vec::new();
+    timeout(Duration::from_secs(10), racing.read_to_end(&mut reply))
+        .await
+        .expect("a connection begun during the switch stayed on the failed member")
+        .ok();
+    now("closing", "west").await;
+    assert!(udp_routes().await.is_empty());
+    check_flow(&mut kept, b'E').await;
+    check_flow(&mut direct, b'E').await;
+    let mut next = flow(closing, b'W').await;
+    assert_eq!(
+        datagrams.send_to(echo_address, b"two").await.unwrap(),
+        b"two"
+    );
+    through(udp_routes().await, "west-node");
+
+    // Returning to the recovered member closes nothing.
+    east_stalled.store(false, Ordering::SeqCst);
+    now("closing", "east").await;
+    check_flow(&mut next, b'W').await;
+    assert_eq!(udp_routes().await.len(), 1);
+    let mut returned = flow(closing, b'E').await;
+
+    // Nor does losing every member, while the choice stays.
+    west_stalled.store(true, Ordering::SeqCst);
+    checked("west", false).await;
+    east_stalled.store(true, Ordering::SeqCst);
+    checked("east", false).await;
+    check_flow(&mut returned, b'E').await;
+    check_flow(&mut kept, b'E').await;
+    process.signal(libc::SIGTERM);
+    assert!(process.exit().await.success());
 }

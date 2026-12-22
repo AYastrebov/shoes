@@ -91,12 +91,14 @@ impl SelectionOwner {
                 "Ignoring {stale} saved selector choices whose members are no longer configured"
             );
         }
+        candidate.automatic.publish();
         self.active = candidate;
         Ok(())
     }
 
     pub fn reconcile(&self, candidate: &SelectionView) -> io::Result<()> {
         self.check_capacity(&candidate.definitions)?;
+        candidate.automatic.adopt(&self.active.automatic);
         candidate.publish_choices(Arc::new(effective(&candidate.definitions, &self.explicit)));
         Ok(())
     }

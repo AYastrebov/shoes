@@ -6,6 +6,8 @@
   interval: 60
   timeout: 5000
   lazy: true
+  # Close connections on a member once its check fails.
+  close_on_failure: true
   client_chains:
     - chain:
         - name: primary
