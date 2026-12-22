@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `check` and `--dry-run` now accept remote rule sets that have no cached copy, including all memory-only ones, instead of failing. They validate what the declaration allows, including the startup download restrictions, and print that the content was not checked. Start and reload are unchanged. See [remote rule sources](https://shoes-rs.github.io/routing/remote-sources/).
 - The Clash API's `/configs` has a `shoesReload` object: which configuration files are accepted, by SHA-256, and whether the latest reload was refused, with its stage and kind of failure. See [reload status](https://shoes-rs.github.io/routing/clash-controller/#reload-status).
 - Builds from the `awg-manager` branch report their own version, `X.Y.Z-awgm.N`, currently `0.3.8-awgm.1`, in `shoes -V` and in the Clash API `/version` endpoint, so they can be told apart from upstream releases. Under semantic versioning this is a prerelease that sorts before `X.Y.Z`; compare `N` separately.
 - Static `hosts` accepts `0.0.0.0` and `::`, which block a name. DNS queries are answered with them, and shoes fails a connection that would need to dial one. They were rejected as configuration errors before. See [blocking a name](https://shoes-rs.github.io/dns/configuration/#blocking-a-name).

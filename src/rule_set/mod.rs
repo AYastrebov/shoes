@@ -678,6 +678,9 @@ fn read_source(source: &RuleSource, compiler: &mut Compiler) -> io::Result<Arc<P
             compiler.sources.insert(key, loaded.predicate.clone());
             return Ok(loaded.predicate.clone());
         }
+        if compiler.unchecked.is_some() && uncached(source, compiler.memory.is_some())? {
+            return unchecked_source(source, compiler);
+        }
         if compiler.memory.is_some() {
             return Err(invalid(
                 "remote rules unavailable in memory; offline checks never download; daemon startup fetches remote sources",
@@ -722,6 +725,76 @@ fn read_source(source: &RuleSource, compiler: &mut Compiler) -> io::Result<Arc<P
         options.custom_flags(libc::O_NONBLOCK);
     }
     read_file(source, options.open(&path)?, path, compiler)
+}
+
+/// A memory-only source has no cached copy by definition. A cache file that exists
+/// but cannot be used still fails the check.
+fn uncached(source: &RuleSource, memory_only: bool) -> io::Result<bool> {
+    if memory_only {
+        return Ok(true);
+    }
+    match std::fs::symlink_metadata(&source.path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Checks what the declaration alone decides and stands a domain condition in for
+/// the content, so that uses of the set which need names are not refused.
+fn unchecked_source(source: &RuleSource, compiler: &mut Compiler) -> io::Result<Arc<Predicate>> {
+    let hint = compiler.remote_files.get(&source.path).copied().flatten();
+    // The generated or chosen cache name can still tell the format.
+    match source.format.or(hint).or_else(|| extension(&source.path)) {
+        Some(format) => {
+            check_options(source, format)?;
+            match format {
+                Format::MihomoYaml | Format::MihomoText if source.behavior.is_none() => {
+                    return Err(invalid("Mihomo YAML/text requires behavior"));
+                }
+                Format::Mrs if source.behavior == Some(Behavior::Classical) => {
+                    return Err(invalid(
+                        "unsupported MRS behavior (classical is not supported)",
+                    ));
+                }
+                Format::GeositeDat | Format::GeoipDat if source.code.is_none() => {
+                    return Err(invalid("DAT sources require an explicit code"));
+                }
+                _ => {}
+            }
+        }
+        // Only SRS and MRS can be told apart by content alone.
+        None if source.code.is_some() || !source.attributes.is_empty() => {
+            return Err(invalid("DAT formats require an explicit format"));
+        }
+        None => {}
+    }
+    if let Some(unchecked) = &mut compiler.unchecked {
+        unchecked.insert(source.path.clone());
+    }
+    compiler.source(|_| {
+        Ok(crate::rules::Expression::Domain(vec![
+            "unchecked.invalid".into(),
+        ]))
+    })
+}
+
+fn check_options<C>(source: &RuleSource<C>, format: Format) -> io::Result<()> {
+    if !matches!(
+        format,
+        Format::MihomoYaml | Format::MihomoText | Format::Mrs
+    ) && source.behavior.is_some()
+    {
+        return Err(invalid("behavior is only valid for Mihomo formats"));
+    }
+    if !matches!(format, Format::GeositeDat | Format::GeoipDat)
+        && (source.code.is_some() || !source.attributes.is_empty())
+    {
+        return Err(invalid(
+            "code and attributes are only valid for DAT formats",
+        ));
+    }
+    Ok(())
 }
 
 fn read_file(
@@ -796,20 +869,7 @@ fn read_data<C>(
     }
     let remote_hint = compiler.remote_files.get(&path).copied().flatten();
     let format = source.format_with_hint(prefix, url_hint.or(remote_hint))?;
-    if !matches!(
-        format,
-        Format::MihomoYaml | Format::MihomoText | Format::Mrs
-    ) && source.behavior.is_some()
-    {
-        return Err(invalid("behavior is only valid for Mihomo formats"));
-    }
-    if !matches!(format, Format::GeositeDat | Format::GeoipDat)
-        && (source.code.is_some() || !source.attributes.is_empty())
-    {
-        return Err(invalid(
-            "code and attributes are only valid for DAT formats",
-        ));
-    }
+    check_options(source, format)?;
     let remote = source.url.is_some() || compiler.remote_files.contains_key(&path);
     let key = SourceKey::new(path, format, source);
     if let Some(predicate) = compiler.sources.get(&key) {

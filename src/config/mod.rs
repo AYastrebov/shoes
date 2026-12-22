@@ -149,6 +149,13 @@ pub async fn compile_configs(configs: Vec<Config>) -> std::io::Result<ValidatedC
     compile_configs_with_memory(configs, None).await
 }
 
+/// Validates for `check`, which accepts uncached remote rule sets.
+pub(crate) async fn compile_configs_offline(
+    configs: Vec<Config>,
+) -> std::io::Result<ValidatedConfigs> {
+    blocking_compile(move || validate::create_server_configs_offline(configs)).await
+}
+
 pub(crate) async fn compile_configs_with_memory(
     configs: Vec<Config>,
     memory: Option<crate::rule_set::MemorySources>,

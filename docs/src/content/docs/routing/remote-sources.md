@@ -63,7 +63,8 @@ cache, lock, staging, or temporary files are created. Download buffers are relea
 after validation and optional cache saving; byte-identical refreshes do not recompile the rules.
 A cold start requires network access; a remote outage prevents startup when
 there is no persistent cache. `check` and `--dry-run` remain offline and cannot
-validate memory-only remote sources. Local file sources still require `path`.
+check the content of memory-only remote sources. Local file sources still require
+`path`.
 
 `global_settings.rule_cache_dir` enables best-effort persistence in one managed directory
 across all config files. Valid downloads remain usable even when saving fails.
@@ -112,8 +113,21 @@ Initial directory creation and exclusive lease acquisition must succeed when
 a cache does not force a refetch. Changing a retained source's URL or decoding
 options fetches a new source instead of reusing its old cache.
 `check` and `--dry-run` stay strictly offline: no fetching, directory
-creation, leases, or installation. They fail for missing or invalid caches; run
-the daemon to populate missing files.
+creation, leases, or installation. A source without a cached copy, including every
+memory-only source, is accepted on its declaration, and the output names it:
+
+```text
+Not checked: content of remote rule set remote:<hash>.rules from https://example.net (no cached copy)
+Configuration valid
+```
+
+Only the URL's origin is printed. These checks still apply to such a source: the URL,
+`download` and `update_interval`; options that contradict a format named by
+`format` or an extension; and the bootstrap restrictions below, since a start
+without a cache must download it. Decoding, an empty list, the compilation budget
+with its real content, and reachability are left to startup or reload. A cache file
+that exists but is invalid or unsafe still fails the check, although startup would
+download a replacement.
 
 Bootstrap downloads support built-in `direct`, inline TCP proxy chains and
 pools, and normal outbound TLS settings with inline, named, or file-backed PEMs.

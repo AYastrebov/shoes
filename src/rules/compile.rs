@@ -23,6 +23,8 @@ pub struct Compiler {
     // Some(memory) is authoritative, even when empty: missing sources never fall back to disk.
     pub(crate) memory: Option<crate::rule_set::MemorySources>,
     pub(crate) remote_files: HashMap<std::path::PathBuf, Option<crate::rule_set::Format>>,
+    // Some only in an offline check: remote sources accepted without content.
+    pub(crate) unchecked: Option<std::collections::BTreeSet<std::path::PathBuf>>,
     bytes: usize,
     entries: usize,
     evaluation_work: usize,

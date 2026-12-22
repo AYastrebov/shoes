@@ -105,9 +105,11 @@ async fn load_candidate(
         } else {
             configs.clone()
         };
-        let mut validated =
-            config::compile_configs_with_memory(configs, for_runtime.then(|| memory.clone()))
-                .await?;
+        let mut validated = if for_runtime {
+            config::compile_configs_with_memory(configs, Some(memory.clone())).await?
+        } else {
+            config::compile_configs_offline(configs).await?
+        };
         validated.reload_files = dependencies;
         tokio::task::spawn_blocking(move || {
             if validated.catalog.is_some() {
@@ -926,7 +928,10 @@ impl ReloadSignal {
 pub async fn run(paths: Vec<String>, dry_run: bool, no_reload: bool) -> io::Result<()> {
     if dry_run {
         let configs = config::load_config_files(&paths).await?;
-        validate_configs(&paths, configs, &mut |_, _, _| {}).await?;
+        let validated = validate_configs(&paths, configs, &mut |_, _, _| {}).await?;
+        for set in &validated.unchecked_rule_sets {
+            println!("Not checked: content of remote rule set {set} (no cached copy)");
+        }
         println!("Configuration valid");
         return Ok(());
     }

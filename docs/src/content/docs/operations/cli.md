@@ -32,7 +32,7 @@ COMMANDS:
 SIGHUP reloads configuration even with `--no-reload`; SIGINT/SIGTERM stop
 listeners without waiting for the TCP reload drain.
 
-`check` and `--dry-run` exit with status 0 for valid configuration and 1 for errors. They do not open listeners, create a file watcher, or perform DNS bootstrap networking. Runtime failures such as unavailable bind addresses remain possible after a successful check.
+`check` and `--dry-run` exit with status 0 for valid configuration and 1 for errors. They do not open listeners, create a file watcher, or perform DNS bootstrap networking. A [remote rule source](/routing/remote-sources/) without a cached copy is accepted on its declaration, and the output says that its content was not checked. Runtime failures such as unavailable bind addresses remain possible after a successful check.
 
 ### Build Information
 

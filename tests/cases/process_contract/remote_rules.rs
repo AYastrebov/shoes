@@ -64,6 +64,18 @@ async fn command(path: &Path, args: &[&str]) -> std::process::Output {
     .unwrap()
 }
 
+/// An offline check accepted a set it could not read, and said so without its URL.
+fn assert_unchecked(output: &std::process::Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("Not checked: content of remote rule set "),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("SECRET"), "{stdout}");
+}
+
 async fn request(listener: &TcpListener) -> TcpStream {
     timeout(Duration::from_secs(8), async {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -152,8 +164,7 @@ async fn memory_sources_bootstrap_once_reuse_on_reload_and_require_network_after
     std::fs::write(&path, value.to_string()).unwrap();
 
     let offline = command(&path, &["--dry-run"]).await;
-    assert!(!offline.status.success());
-    assert!(String::from_utf8_lossy(&offline.stderr).contains("offline checks never download"));
+    assert_unchecked(&offline);
     assert!(
         timeout(Duration::from_millis(50), origin.accept())
             .await
@@ -439,16 +450,13 @@ async fn offline_checks_never_download_and_runtime_refetches_invalid_caches() {
         ),
         "7d",
     );
-    let output = command(&path, &["--dry-run"]).await;
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("offline checks never download"));
+    assert_unchecked(&command(&path, &["--dry-run"]).await);
     let output = Command::new(env!("CARGO_BIN_EXE_shoes"))
         .args(["check", "-t", "1"])
         .arg(&path)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("offline checks never download"));
+    assert_unchecked(&output);
     assert!(!root.exists());
     std::fs::create_dir(&root).unwrap();
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -486,6 +494,90 @@ async fn offline_checks_never_download_and_runtime_refetches_invalid_caches() {
             .is_err()
     );
     assert!(TcpStream::connect(address).await.is_err());
+}
+
+#[tokio::test]
+async fn offline_checks_validate_what_an_uncached_source_declares() {
+    let dir = directory();
+    let path = dir.path().join("config.yaml");
+    let source = serde_json::json!({
+        "url": "https://lists.invalid/SECRET-PATH/list?token=SECRET",
+        "download": {"client_chain": "direct", "bootstrap_url": "system"},
+    });
+    let config = |source: &serde_json::Value, extra: Option<serde_json::Value>| {
+        let mut config = vec![
+            serde_json::json!({"rule_source_group": "remote", "rules": [source]}),
+            serde_json::json!({"dns_group": "fake", "dns_servers": "udp://192.0.2.53",
+                "fake_ip": {"only_rule_source_group": "remote"}}),
+            serde_json::json!({"address": "127.0.0.1:1", "protocol": {"type": "socks"},
+            "dns": {"servers": "fake"}, "rules": [
+                {"masks": {"rule_source_group": "remote"}, "action": "block"},
+                {"masks": {"any_destination": true}, "action": "allow"}
+            ]}),
+        ];
+        config.extend(extra);
+        serde_json::Value::Array(config).to_string()
+    };
+    // A Fake DNS scope needs names; unknown content must not be taken to have none.
+    std::fs::write(&path, config(&source, None)).unwrap();
+    let output = command(&path, &["--dry-run"]).await;
+    assert_unchecked(&output);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(" from https://lists.invalid (no cached")
+    );
+    let named = serde_json::json!({"dns_group": "named", "dns_servers": "udp://192.0.2.53"});
+    for (field, value, extra, expected) in [
+        (
+            "format",
+            serde_json::json!("mihomo_yaml"),
+            None,
+            "requires behavior",
+        ),
+        (
+            "format",
+            serde_json::json!("geosite_dat"),
+            None,
+            "require an explicit code",
+        ),
+        (
+            "code",
+            serde_json::json!("cn"),
+            None,
+            "require an explicit format",
+        ),
+        (
+            "update_interval",
+            serde_json::json!("1w"),
+            None,
+            "update_interval",
+        ),
+        (
+            "url",
+            serde_json::json!("ftp://lists.invalid/list"),
+            None,
+            "requires HTTP(S)",
+        ),
+        (
+            "download",
+            serde_json::json!({"client_chain": "missing", "bootstrap_url": "system"}),
+            None,
+            "missing",
+        ),
+        (
+            "download",
+            serde_json::json!({"client_chain": "direct", "bootstrap_url": "named"}),
+            Some(named),
+            "named DNS groups are not supported",
+        ),
+    ] {
+        let mut broken = source.clone();
+        broken[field] = value;
+        std::fs::write(&path, config(&broken, extra)).unwrap();
+        let output = command(&path, &["--dry-run"]).await;
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{field}: {expected}");
+        assert!(error.contains(expected), "{field}: {error}");
+    }
 }
 
 #[tokio::test]
@@ -542,8 +634,7 @@ async fn startup_creates_nested_caches_before_listeners_and_holds_the_lease() {
         .output()
         .unwrap();
     for output in [dry_run, check] {
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("offline checks never download"));
+        assert_unchecked(&output);
     }
     assert!(!dir.path().join("missing").exists());
     let mut child = Process::start(&path, &[]);

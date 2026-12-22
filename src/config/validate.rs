@@ -42,6 +42,8 @@ pub struct ValidatedConfigs {
     pub wireguard_endpoints: Vec<super::types::wireguard::WireguardDeviceConfig>,
     pub(crate) remote_rules: Vec<crate::rule_set::ResolvedRuleSource>,
     pub(crate) rule_cache_dir: Option<std::path::PathBuf>,
+    /// Remote rule sets that an offline check accepted without their content.
+    pub(crate) unchecked_rule_sets: Vec<String>,
 }
 
 impl ValidatedConfigs {
@@ -86,9 +88,50 @@ pub fn create_server_configs(all_configs: Vec<Config>) -> std::io::Result<Valida
 }
 
 pub(super) fn create_server_configs_with_memory(
-    mut all_configs: Vec<Config>,
+    all_configs: Vec<Config>,
     memory: Option<crate::rule_set::MemorySources>,
 ) -> std::io::Result<ValidatedConfigs> {
+    create_validated(all_configs, memory, false).map(|(validated, _)| validated)
+}
+
+/// `check` never downloads, so it takes a remote rule set without a cached copy on
+/// its declaration. A cold start downloads each of those, so their bootstrap routes
+/// must satisfy the startup restrictions.
+pub(super) fn create_server_configs_offline(
+    all_configs: Vec<Config>,
+) -> std::io::Result<ValidatedConfigs> {
+    #[cfg(unix)]
+    let mut declared = all_configs.clone();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let (mut validated, unchecked) = create_validated(all_configs, None, true)?;
+    #[cfg(unix)]
+    if !unchecked.is_empty() {
+        let mut sources = crate::rule_set::remote_sources(&mut declared)?;
+        sources.retain(|source| unchecked.contains(&source.path));
+        for source in &sources {
+            // The origin only: paths and queries of list URLs can carry tokens.
+            let url = source.parsed_url()?.expect("remote source checked");
+            validated.unchecked_rule_sets.push(format!(
+                "{} from {}",
+                source.path.display(),
+                url.origin().ascii_serialization()
+            ));
+        }
+        validate_rule_bootstrap(&declared, sources)?;
+    }
+    #[cfg(not(unix))]
+    let _ = unchecked;
+    Ok(validated)
+}
+
+fn create_validated(
+    mut all_configs: Vec<Config>,
+    memory: Option<crate::rule_set::MemorySources>,
+    offline: bool,
+) -> std::io::Result<(
+    ValidatedConfigs,
+    std::collections::BTreeSet<std::path::PathBuf>,
+)> {
     crate::rule_set::validate_remote_paths(&mut all_configs, &[])?;
     let rule_cache_dir = crate::rule_set::cache_directory(&all_configs)?;
 
@@ -97,6 +140,7 @@ pub(super) fn create_server_configs_with_memory(
     let mut control = super::ControlConfig::default();
     let mut compiler = crate::rules::Compiler::default();
     compiler.memory = memory.or_else(|| rule_cache_dir.is_none().then(Default::default));
+    compiler.unchecked = offline.then(Default::default);
     let mut reload_files = crate::rule_set::dependencies(&mut all_configs)?;
     reload_files.extend(super::pem_reload_dependencies(&mut all_configs)?);
     let remote_rules = crate::rule_set::normalize_sources(&mut all_configs, &mut compiler)?;
@@ -485,6 +529,7 @@ pub(super) fn create_server_configs_with_memory(
         wireguard_endpoints: Vec::new(),
         remote_rules,
         rule_cache_dir,
+        unchecked_rule_sets: Vec::new(),
     };
     validate_wireguard_dns(&validated)?;
     #[cfg(unix)]
@@ -501,7 +546,7 @@ pub(super) fn create_server_configs_with_memory(
             })
         })
         .transpose()?;
-    Ok(validated)
+    Ok((validated, compiler.unchecked.take().unwrap_or_default()))
 }
 
 fn resolve_rule_downloads(
