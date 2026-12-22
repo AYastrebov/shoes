@@ -201,24 +201,20 @@ impl AutomaticGroup {
         if state.revision != revision {
             return;
         }
-        let first = state
-            .samples
-            .insert(
-                member.into(),
-                Sample {
-                    at: Instant::now(),
-                    delay,
-                },
-            )
-            .is_none();
+        state.samples.insert(
+            member.into(),
+            Sample {
+                at: Instant::now(),
+                delay,
+            },
+        );
         if let Some(routes) = &self.routes {
-            routes.read().lock().checked(
-                self.instance,
-                member,
-                first,
-                &|name| healthy(&state, name),
-                &|name| failed(&state, name),
-            );
+            routes
+                .read()
+                .lock()
+                .checked(self.instance, &|name| healthy(&state, name), &|name| {
+                    failed(&state, name)
+                });
         }
     }
     fn fresh(&self, sample: &Sample, now: Instant) -> bool {
@@ -275,7 +271,6 @@ impl AutomaticGroup {
                 order,
                 &selected,
                 interrupt.token.clone(),
-                &|name| failed(&state, name),
             );
             interrupt.holds.push(hold);
         }
@@ -647,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn leaving_a_failed_member_closes_its_connections_and_returning_closes_nothing() {
+    fn a_failed_member_closes_its_connections_and_a_return_closes_nothing() {
         let groups = closing_group(&["a", "b", "c"]);
         let all = ["a", "b", "c"];
         for member in all {
@@ -667,7 +662,33 @@ mod tests {
         assert!(!second.token.is_cancelled(), "a return closes nothing");
         assert_eq!(connect(&groups, &all, false).0, "a");
         check(&groups, "b", false);
-        assert!(!second.token.is_cancelled(), "the group had already left b");
+        assert!(
+            second.token.is_cancelled(),
+            "b failed after the group left it"
+        );
+    }
+
+    #[test]
+    fn connections_left_on_a_member_close_once_it_has_failed_and_another_works() {
+        let groups = closing_group(&["a", "b"]);
+        let all = ["a", "b"];
+        check(&groups, "a", false);
+        check(&groups, "b", true);
+        let (member, left) = connect(&groups, &all, false);
+        assert_eq!(member, "b");
+        check(&groups, "a", true);
+        let (member, current) = connect(&groups, &all, false);
+        assert_eq!(member, "a");
+
+        // Both fail: the choice stays, and nothing closes.
+        check(&groups, "a", false);
+        assert!(current.token.is_cancelled(), "b still works here");
+        assert!(!left.token.is_cancelled());
+        check(&groups, "b", false);
+        check(&groups, "a", false);
+        assert!(!left.token.is_cancelled(), "no member works");
+        check(&groups, "a", true);
+        assert!(left.token.is_cancelled());
     }
 
     #[test]

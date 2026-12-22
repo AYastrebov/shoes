@@ -2468,13 +2468,27 @@ async fn fallback_closes_connections_of_a_failed_member_and_no_others() {
     assert_eq!(udp_routes().await.len(), 1);
     let mut returned = flow(closing, b'E').await;
 
-    // Nor does losing every member, while the choice stays.
+    // The member the group left behind fails later: its connections close then.
     west_stalled.store(true, Ordering::SeqCst);
-    checked("west", false).await;
+    assert_closed(&mut next).await;
+    timeout(Duration::from_secs(5), async {
+        while !udp_routes().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a UDP flow stayed on a failed member");
+    check_flow(&mut returned, b'E').await;
+
+    // Losing every member closes nothing while the choice stays, until one works.
     east_stalled.store(true, Ordering::SeqCst);
     checked("east", false).await;
     check_flow(&mut returned, b'E').await;
+    west_stalled.store(false, Ordering::SeqCst);
+    assert_closed(&mut returned).await;
+    now("closing", "west").await;
     check_flow(&mut kept, b'E').await;
+    check_flow(&mut direct, b'E').await;
     process.signal(libc::SIGTERM);
     assert!(process.exit().await.success());
 }

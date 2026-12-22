@@ -242,18 +242,18 @@ started on, both after a failure and after the preferred member returns, unless
 
 #### Closing connections of a failed member
 
-With `close_on_failure: true`, leaving a member because its check failed closes
-the TCP connections and UDP flows that go through that member by way of this group,
-so applications reconnect through the next one instead of waiting on a dead path.
-A connection still being set up through it fails. Returning to a recovered earlier
-member closes nothing, and neither does losing every member while the choice stays.
+With `close_on_failure: true`, once a member's check has failed and another member
+works, the TCP connections and UDP flows that go through the failed member by way
+of this group are closed, so applications reconnect instead of waiting on a dead
+path. A connection still being set up through it fails. This covers the member in
+use and also one the group already left by returning to a better one. A return by
+itself closes nothing. While no member works nothing is closed; connections on the
+failed members close when one works again.
 
 - Connections that reach the same member through another group or rule stay open.
   This includes a `fallback` group without the option.
 - With nested groups and multi-hop paths, a connection belongs to each
   `fallback` group with the option that chose part of its path, and any of them can close it.
-- A group that already returned to a better-ranked member does not close the
-  connections left on the previous one if that member fails later.
 - A reload keeps watching open connections by group and member name. Connections
   stay open if their group or member is gone, or the group no longer has the option.
 - A `lazy` group keeps checking while it has such connections open.

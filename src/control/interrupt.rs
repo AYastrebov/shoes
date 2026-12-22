@@ -1,4 +1,4 @@
-//! Closing connections when a fallback group leaves a member that failed its check.
+//! Closing connections on fallback members that failed their check.
 //!
 //! A connection takes one cancellation token and holds it in every such group on
 //! its route, at the moment the group chooses the member. Cancelling the token
@@ -33,24 +33,6 @@ pub(crate) struct Routes {
 struct Route {
     current: String,
     held: HashMap<String, HashMap<u64, CancellationToken>>,
-}
-
-impl Route {
-    fn close(&mut self, member: &str) {
-        for token in self.held.remove(member).into_iter().flatten() {
-            token.1.cancel();
-        }
-    }
-
-    /// Leaving a member that failed closes it. Returning from a working one does not.
-    fn move_to(&mut self, member: &str, failed: &impl Fn(&str) -> bool) {
-        if self.current != member {
-            let previous = std::mem::replace(&mut self.current, member.to_owned());
-            if failed(&previous) {
-                self.close(&previous);
-            }
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -97,7 +79,6 @@ impl Routes {
         eligible: Vec<String>,
         member: &str,
         token: CancellationToken,
-        failed: &impl Fn(&str) -> bool,
     ) -> Hold {
         let mut state = routes.lock();
         state.next += 1;
@@ -105,7 +86,7 @@ impl Routes {
         let owned = state.owned_by(instance);
         let route = state.routes.entry(eligible.clone()).or_default();
         if owned || route.current.is_empty() {
-            route.move_to(member, failed);
+            member.clone_into(&mut route.current);
         }
         route
             .held
@@ -120,13 +101,12 @@ impl Routes {
         }
     }
 
-    /// Applies the result of a check of `member`. `first` marks its first result:
-    /// a group may pass over a member before that member's check has failed.
+    /// Applies the results of the checks: the choice moves to the first working
+    /// member, and connections on members that failed close. That includes a
+    /// member the group already left by returning to a better one.
     pub(crate) fn checked(
         &mut self,
         instance: u64,
-        member: &str,
-        first: bool,
         healthy: &impl Fn(&str) -> bool,
         failed: &impl Fn(&str) -> bool,
     ) {
@@ -135,12 +115,17 @@ impl Routes {
         }
         for (eligible, route) in &mut self.routes {
             // With no working member the choice stays, and nothing closes.
-            if let Some(next) = eligible.iter().find(|name| healthy(name)) {
-                route.move_to(next, failed);
-            }
-            if first && failed(member) && route.current != member {
-                route.close(member);
-            }
+            let Some(next) = eligible.iter().find(|name| healthy(name)) else {
+                continue;
+            };
+            next.clone_into(&mut route.current);
+            route.held.retain(|member, held| {
+                let failed = failed(member);
+                if failed {
+                    held.values().for_each(CancellationToken::cancel);
+                }
+                !failed
+            });
         }
     }
 
