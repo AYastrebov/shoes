@@ -124,7 +124,8 @@ URL 测试、DNS 上游、NTP、ACME，以及 VLESS 和 AnyTLS 的回落连接�
 名称由 C 库发送，不做检查；如果这些数据包进入 TUN，shoes 为它们发起的拨号会被检查。
 WireGuard 端点的所有对端共用一个套接字，因此为某个对端做的绑定对所有对端生效。
 
-日志会说明发生了什么，每一类消息十秒内最多一条：
+日志会说明发生了什么，每一类消息十秒内最多一条。拒绝以错误级别记录，因此在默认日志级别下
+可见；关于绑定拨号的那一行需要 `RUST_LOG=info`：
 
 ```text
 The route to 198.51.100.10:443 (TCP) leads into shoes' own TUN tun0; dialing it through eth0
@@ -132,7 +133,7 @@ Refused a direct TCP connection to 198.51.100.10:443: its route leads into shoes
 ```
 
 TUN 启动后如果某次查询失败，该拨号会被拒绝，因为拒绝一个连接的代价小于形成环路。如果 TUN
-启动时根本无法读取路由表，shoes 会发出警告，并按原方式拨号。
+启动时根本无法读取路由表，shoes 会记录一条错误，并按原方式拨号。
 
 #### 防火墙重定向
 

@@ -177,7 +177,9 @@ up are sent by the C library and are not checked; if those packets enter the
 TUN, the dial shoes makes for them is. A WireGuard endpoint has one socket for
 all its peers, so a binding made for one peer serves them all.
 
-The log names what happened, at most once in ten seconds for each kind:
+The log names what happened, at most once in ten seconds for each kind. A
+refusal is logged as an error, so it shows at the default level; the line about
+a dial that was bound needs `RUST_LOG=info`:
 
 ```text
 The route to 198.51.100.10:443 (TCP) leads into shoes' own TUN tun0; dialing it through eth0
@@ -186,7 +188,7 @@ Refused a direct TCP connection to 198.51.100.10:443: its route leads into shoes
 
 A lookup that fails after the TUN has started refuses that dial, since one
 refused connection is cheaper than a loop. If the routing table cannot be read
-at all when the TUN starts, shoes warns and dials as before.
+at all when the TUN starts, shoes logs an error and dials as before.
 
 #### Redirection by a firewall
 

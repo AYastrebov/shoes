@@ -206,7 +206,7 @@ mod linux {
     }
 
     fn refuse(message: String) -> io::Error {
-        REFUSED.log(log::Level::Warn, format_args!("{message}"));
+        REFUSED.log(log::Level::Error, format_args!("{message}"));
         io::Error::new(io::ErrorKind::ConnectionRefused, message)
     }
 
@@ -236,7 +236,7 @@ mod linux {
         }
         let index = unsafe { libc::if_nametoindex(request.ifr_name.as_ptr()) };
         if index == 0 {
-            log::warn!(
+            log::error!(
                 "Cannot find the interface of the TUN: {}; direct connections are not kept out of it",
                 io::Error::last_os_error()
             );
@@ -246,7 +246,7 @@ mod linux {
         if state.netlink.is_none() {
             match open_netlink() {
                 Ok(netlink) => state.netlink = Some(netlink),
-                Err(error) => log::warn!(
+                Err(error) => log::error!(
                     "Cannot read the routing table: {error}; direct connections are not kept out of the TUN"
                 ),
             }
@@ -544,7 +544,7 @@ mod linux {
                 .is_some_and(|original| locals.contains(&canonical(original)));
         if own {
             RETURNED.log(
-                log::Level::Warn,
+                log::Level::Error,
                 format_args!(
                     "{REFUSAL}{protocol} connection to {destination}: shoes' own dial came back into its TUN; a firewall mark or rule sends it there"
                 ),

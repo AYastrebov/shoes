@@ -222,6 +222,14 @@ impl Shoes {
         self.log.lock().unwrap().clone()
     }
 
+    /// A refusal has to show without `RUST_LOG`, where only errors are logged.
+    fn assert_error(&self, text: &str) {
+        self.wait_for(text);
+        let log = self.log();
+        let line = log.lines().find(|line| line.contains(text)).unwrap();
+        assert!(line.contains("ERROR"), "{line}");
+    }
+
     fn wait_for(&self, text: &str) {
         let deadline = Instant::now() + PATIENCE;
         while !self.log().contains(text) {
@@ -325,7 +333,7 @@ fn marked_dials(shoes: &Shoes, seen: &Seen) {
         udp("198.51.100.10").unwrap();
         reached(seen, "198.51.100.10", "10.201.0.1");
     }
-    shoes.wait_for("shoes' own dial came back into its TUN");
+    shoes.assert_error("shoes' own dial came back into its TUN");
     root("iptables", "-t mangle -F OUTPUT");
     root("iptables", "-t nat -F POSTROUTING");
     ip("rule del pref 100");
@@ -410,7 +418,7 @@ fn inside(server: &str) {
     assert!(tcp("198.51.100.10").is_err());
     assert!(tcp("2001:db8:77::10").is_err());
     assert!(udp("198.51.100.10").is_err());
-    shoes.wait_for("Refused a direct TCP connection to 198.51.100.10:7000");
+    shoes.assert_error("Refused a direct TCP connection to 198.51.100.10:7000");
     assert!(
         seen.lock().unwrap().is_empty(),
         "{:?}",
