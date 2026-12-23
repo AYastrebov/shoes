@@ -62,7 +62,7 @@ compiler: rustc 1.99.1 (58cf8f9c3 2026-10-13)
 构建元数据的输入方式见[安装](/zh-cn/start/installation/)。
 
 `awg-manager` 分支的构建使用软件包版本 `X.Y.Z-awgm.N`，其中 `X.Y.Z` 是所基于的上游版本，例如
-`shoes 0.3.8-awgm.2`。Clash API 的 `/version` 端点返回不带提交后缀的版本。按语义化版本规则，这一预发布版本
+`shoes 0.3.8-awgm.3`。Clash API 的 `/version` 端点返回不带提交后缀的版本。按语义化版本规则，这一预发布版本
 排在 `X.Y.Z` 之前，因此要求最低构建版本时需单独比较 `N`。
 
 ### Tendns TXT 生成

@@ -555,6 +555,6 @@ fn short_version_names_the_awgm_build() {
     let (upstream, build) = version.split_once("-awgm.").expect("X.Y.Z-awgm.N");
     assert_eq!(upstream.split('.').count(), 3);
     assert!(upstream.split('.').all(|part| part.parse::<u64>().is_ok()));
-    // awgm.2 added options that the awg-manager module writes.
-    assert!(build.parse::<u64>().unwrap() >= 2);
+    // awgm.3 added options and endpoints that the awg-manager module uses.
+    assert!(build.parse::<u64>().unwrap() >= 3);
 }
