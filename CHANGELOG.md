@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- On Linux, a connection that shoes dials without a tunnel no longer returns through shoes' own TUN. When the route to the destination leads there, the socket is bound to the interface of the default route, or the dial is refused when there is none. All other routing is unchanged. See [direct dials and routes into the TUN](https://shoes-rs.github.io/config/tun/#direct-dials-and-routes-into-the-tun).
 - Remote and local rule sources accept a `name`. Logs, errors and the controller call a source by it instead of an internal hash or cache path; an unnamed remote source is shown by its origin and a short hash, never by the rest of its URL. See [names in logs](https://shoes-rs.github.io/routing/remote-sources/#names-in-logs).
 - The Clash API reports the destination address ranges of the rule sets in use at `GET /shoes/rule-sets`, and announces changes on `GET /shoes/rule-sets/changes`. See [rule-set address ranges](https://shoes-rs.github.io/routing/clash-controller/#rule-set-address-ranges).
 - `--ready-fd FD` reports startup to a parent process: once the first start serves, shoes writes the byte `1` to this inherited pipe and closes it; a failed start closes it without the byte. Unix only. See [readiness notification](https://shoes-rs.github.io/operations/cli/#readiness-notification).

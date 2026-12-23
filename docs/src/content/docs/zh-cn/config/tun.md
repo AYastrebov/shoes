@@ -104,6 +104,39 @@ shoes 在 iOS 和 macOS 上创建的设备始终使用四字节数据包信息�
 
 该选项不能与 `address`、`netmask`、`destination`、`device_fd`、`packet_information` 和 `auto_route` 同时使用，并且每个设备名称只能出现一次。省略 `segmentation_offload` 时，在不支持分段卸载的内核上，shoes 会在启动时重新打开设备一次；在这类内核上请将其设为 `false`，使接口只出现一次。
 
+### 直连拨号与指向 TUN 的路由
+
+指向 shoes TUN 的路由同样作用于 shoes 自己发起的连接。对这类地址的直连拨号会作为新连接
+回到 TUN，再次被拨号，永不停止。以下情况会发生：某条规则按名称直连，而该名称的地址被路由
+到 TUN；规则删除后路由仍然保留；shoes 把某个名称（例如规则列表的主机名）解析到了被路由的
+地址。
+
+因此在 Linux 上，对每个没有用 `bind_interface` 绑定接口的拨号，shoes 会先向内核查询目标
+将从哪个接口发出。此功能无需配置，没有 TUN 时没有任何开销。
+
+- 如果结果不是本 shoes 进程的 TUN，拨号保持不变：静态路由、其他 VPN 和其他上行链路照常
+  生效。
+- 如果是，仅把这一个套接字绑定到主路由表中默认路由的接口。默认路由最多每秒读取一次。
+- 如果没有任何默认路由能避开 TUN，则拒绝该拨号。
+
+覆盖范围：直连 TCP 和 UDP、到代理服务器的连接（包括 QUIC 和 WireGuard）、规则列表下载、
+URL 测试、DNS 上游、NTP、ACME，以及 VLESS 和 AnyTLS 的回落连接。由操作系统解析器查询的
+名称由 C 库发送，不做检查；如果这些数据包进入 TUN，shoes 为它们发起的拨号会被检查。
+WireGuard 端点的所有对端共用一个套接字，因此为某个对端做的绑定对所有对端生效。
+
+日志会说明发生了什么，每一类消息十秒内最多一条：
+
+```text
+The route to 198.51.100.10:443 (TCP) leads into shoes' own TUN tun0; dialing it through eth0
+Refused a direct TCP connection to 198.51.100.10:443: its route leads into shoes' own TUN tun0 and no default route avoids it
+```
+
+TUN 启动后如果某次查询失败，该拨号会被拒绝，因为拒绝一个连接的代价小于形成环路。如果 TUN
+启动时根本无法读取路由表，shoes 会发出警告，并按原方式拨号。
+
+不覆盖：把流量再转发回本 TUN 的另一个 shoes 进程或其他程序，以及属于其他网络命名空间的
+TUN 文件描述符。
+
 ### 托管 Linux 桌面捕获
 
 `auto_route: true` 为 shoes 进程提供一个非持久性 TUN、私有路由表、策略规则、nftables 表和可选的每链路 DNS 配置的所有权。它使用 conntrack 感知输出标记捕获主机发起的 TCP/UDP。除非 `auto_redirect: true` 选择内核 TCP REDIRECT，否则两种协议均使用现有的 TUN 引擎。系统 `nft` 可执行文件仅针对控制平面更改和协调运行，而不针对每个数据包或连接运行。

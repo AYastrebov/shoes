@@ -297,6 +297,8 @@ struct Socket {
     gate: Arc<TxGate>,
     receive_errors: AtomicUsize,
     send_errors: AtomicUsize,
+    /// Set for a socket whose targets the loop guard has to watch.
+    routed: Option<crate::loop_guard::SharedSocket>,
 }
 impl Drop for Socket {
     fn drop(&mut self) {
@@ -326,6 +328,15 @@ fn send_target(mut target: SocketAddr, ipv6: bool) -> SocketAddr {
 impl Socket {
     fn socket(&self) -> &tokio::net::UdpSocket {
         self.socket.as_ref().unwrap()
+    }
+
+    /// Whether a datagram for `target` may leave this socket.
+    fn routes_to(&self, target: SocketAddr) -> bool {
+        self.routed.as_ref().is_none_or(|routed| {
+            routed
+                .before_send(socket2::SockRef::from(self.socket()), target)
+                .is_ok()
+        })
     }
 
     /// Runs a raw non-blocking send closure under Tokio writable readiness while tracking
@@ -418,6 +429,8 @@ impl Factory {
             recv: buffer_size,
             send: buffer_size.min(WIREGUARD_MAX_SEND_BUFFER_SIZE),
         };
+        // A listener answers whoever reached it, and a configured interface is kept.
+        let routed = (listen.is_none() && interface.is_none()).then(Default::default);
         let socket = if let Some(listen) = listen {
             let socket = crate::socket_util::new_outbound_socket2_udp_socket_with_buffers(
                 listen.is_ipv6(),
@@ -439,6 +452,7 @@ impl Factory {
             gate: Arc::clone(&gate),
             receive_errors: AtomicUsize::new(0),
             send_errors: AtomicUsize::new(0),
+            routed,
         }));
         Ok((
             Self(Some((
@@ -538,6 +552,10 @@ impl UdpSend for Udp {
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     type SendManyBuf = ();
     async fn send_to(&self, packet: Packet, target: SocketAddr) -> io::Result<()> {
+        if !self.0.routes_to(target) {
+            self.0.gate.on_completed(1);
+            return Ok(());
+        }
         let target = socket2::SockAddr::from(send_target(target, self.0.ipv6));
         let raw_socket = socket2::SockRef::from(self.0.socket());
         // Calls raw non-blocking `sendto` so Tokio's `async_io` readiness is not nested with
@@ -570,6 +588,11 @@ impl UdpSend for Udp {
     ) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         let fd = self.0.socket().as_raw_fd();
+        let queued = packets.len();
+        packets.retain(|(_, target)| self.0.routes_to(*target));
+        if packets.len() != queued {
+            self.0.gate.on_completed(queued - packets.len());
+        }
         let mut offset = 0;
         while offset < packets.len() {
             let count = (packets.len() - offset).min(batch::UDP_BATCH_SIZE);

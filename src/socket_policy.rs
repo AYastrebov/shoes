@@ -116,6 +116,17 @@ pub(crate) fn apply(socket: socket2::SockRef<'_>, interface: Option<&str>) -> io
     Ok(())
 }
 
+/// The mark an outbound socket gets here.
+pub(crate) fn mark() -> u32 {
+    #[cfg(target_os = "linux")]
+    return POLICY
+        .read()
+        .as_ref()
+        .map_or(0, |policy| policy.bypass_mark);
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
 pub(crate) fn check_native_hostname() -> io::Result<()> {
     if bootstrap().is_some() {
         return Err(io::Error::new(

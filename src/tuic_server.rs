@@ -281,7 +281,8 @@ async fn run_bidirectional_loop(
                 }
                 Err(e) => {
                     // TCP proxying errors are just logged (handle_task.rs:238-246)
-                    error!("Error processing TCP stream: {e}");
+                    let level = crate::loop_guard::failure_level(&e);
+                    log::log!(level, "Error processing TCP stream: {e}");
                 }
             }
         });

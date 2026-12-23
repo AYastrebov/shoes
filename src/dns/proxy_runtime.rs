@@ -205,7 +205,7 @@ impl RuntimeProvider for ProxyRuntimeProvider {
     fn bind_udp(
         &self,
         local_addr: SocketAddr,
-        _server_addr: SocketAddr,
+        server_addr: SocketAddr,
     ) -> Pin<Box<dyn Send + Future<Output = Result<Self::Udp, io::Error>>>> {
         let chain_group = self.chain_group.clone();
         let retirement = self.retirement.clone();
@@ -218,11 +218,13 @@ impl RuntimeProvider for ProxyRuntimeProvider {
                 ));
             }
             let bind_interface = chain_group.select_bind_interface()?;
+            let bound = bind_interface.is_some();
             let socket = crate::socket_util::new_outbound_socket2_udp_socket(
                 local_addr.is_ipv6(),
                 bind_interface,
                 Some(local_addr),
             )?;
+            crate::loop_guard::udp(socket2::SockRef::from(&socket), server_addr, bound)?;
             tokio::net::UdpSocket::from_std(socket.into())
         })
     }
@@ -247,7 +249,7 @@ impl QuicSocketBinder for ProxyQuicBinder {
     fn bind_quic(
         &self,
         local_addr: SocketAddr,
-        _server_addr: SocketAddr,
+        server_addr: SocketAddr,
     ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, io::Error> {
         if self.retirement.is_cancelled() {
             return Err(io::Error::new(
@@ -257,11 +259,14 @@ impl QuicSocketBinder for ProxyQuicBinder {
         }
         let memory = crate::resources::try_quic_memory(self.memory_bytes)
             .ok_or_else(|| crate::resources::quic_memory_exhausted(self.memory_bytes))?;
+        let bind_interface = self.chain_group.select_bind_interface()?;
+        let bound = bind_interface.is_some();
         let socket = crate::socket_util::new_outbound_socket2_udp_socket(
             local_addr.is_ipv6(),
-            self.chain_group.select_bind_interface()?,
+            bind_interface,
             Some(local_addr),
         )?;
+        crate::loop_guard::udp(socket2::SockRef::from(&socket), server_addr, bound)?;
         crate::socket_util::set_udp_socket_buffers(
             socket2::SockRef::from(&socket),
             self.socket_buffer,

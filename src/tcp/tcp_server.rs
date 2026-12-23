@@ -84,7 +84,14 @@ async fn run_tcp_server(
         tasks.spawn(async move {
             let _permit = permit;
             if let Err(e) = process_stream(stream, cloned_handler, cloned_resolver).await {
-                error!("{}:{} finished with error: {:?}", addr.ip(), addr.port(), e);
+                let level = crate::loop_guard::failure_level(&e);
+                log::log!(
+                    level,
+                    "{}:{} finished with error: {:?}",
+                    addr.ip(),
+                    addr.port(),
+                    e
+                );
             } else {
                 debug!("{}:{} finished successfully", addr.ip(), addr.port());
             }
@@ -122,7 +129,8 @@ async fn run_unix_server(
         tasks.spawn(async move {
             let _permit = permit;
             if let Err(e) = process_stream(stream, cloned_handler, cloned_resolver).await {
-                error!("{addr:?} finished with error: {e:?}");
+                let level = crate::loop_guard::failure_level(&e);
+                log::log!(level, "{addr:?} finished with error: {e:?}");
             } else {
                 debug!("{addr:?} finished successfully");
             }

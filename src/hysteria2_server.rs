@@ -552,7 +552,8 @@ async fn run_tcp_loop(
             )
             .await
             {
-                error!("Failed to process streams: {e}");
+                let level = crate::loop_guard::failure_level(&e);
+                log::log!(level, "Failed to process streams: {e}");
             }
         });
     }

@@ -201,7 +201,8 @@ impl AnyTlsServerHandler {
         log::debug!("AnyTLS FALLBACK: Resolved {} to {}", fallback, dest_addr);
 
         let socket = crate::socket_util::new_tcp_socket(None, dest_addr.is_ipv6())?;
-        let mut dest_stream: Box<dyn AsyncStream> = Box::new(socket.connect(dest_addr).await?);
+        let mut dest_stream: Box<dyn AsyncStream> =
+            Box::new(crate::loop_guard::connect(socket, dest_addr, false).await?);
 
         log::debug!(
             "AnyTLS FALLBACK: Connected to fallback, forwarding {} bytes",

@@ -167,6 +167,9 @@ async fn run_tun_server_inner(
         }
     };
 
+    // Held while the server runs: direct dials are kept out of this device.
+    let _guarded = crate::loop_guard::register_tun(std::os::fd::AsRawFd::as_raw_fd(&fd));
+
     // Creates the direct TCP stack in a dedicated thread.
     let mut stack_config = config.clone();
     if config.raw_fd.is_none() && cfg!(any(target_os = "macos", target_os = "ios")) {
@@ -324,7 +327,10 @@ pub(crate) async fn handle_tcp_connection<T: crate::async_stream::AsyncStream>(
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "TUN TCP setup timed out"))
     .and_then(|result| result)
-    .inspect_err(|error| warn!("Failed to connect to {}: {}", target, error))?;
+    .inspect_err(|error| {
+        let level = crate::loop_guard::failure_level(error).max(log::Level::Warn);
+        log::log!(level, "Failed to connect to {}: {}", target, error)
+    })?;
     drop(proxy_selector);
     drop(resolver);
 

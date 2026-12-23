@@ -152,6 +152,45 @@ With `segmentation_offload` omitted, a kernel without offload support makes
 shoes reopen the device once at startup; set it to `false` on such kernels so
 the interface appears only once.
 
+### Direct Dials and Routes Into the TUN
+
+A route that leads into a TUN of shoes applies to shoes' own connections too.
+A direct dial to such an address would arrive on the TUN as a new connection
+and be dialed again, without end. This happens when a rule sends a name direct
+whose address is routed into the TUN, when a route stays after its rule is gone,
+and when shoes resolves a name, such as a rule list host, to a routed address.
+
+On Linux shoes therefore asks the kernel, before each dial that no
+`bind_interface` binds, which interface the destination would leave by. This
+needs no configuration and costs nothing without a TUN.
+
+- If the answer is not a TUN of this shoes process, the dial is not changed:
+  static routes, other VPNs and further uplinks are followed as before.
+- If it is, this one socket is bound to the interface of the default route in
+  the main routing table. The default routes are read at most once a second.
+- If no default route avoids the TUN, the dial is refused.
+
+This covers direct TCP and UDP, connections to proxy servers including QUIC
+and WireGuard ones, rule list downloads, URL tests, DNS upstreams, NTP, ACME and
+the VLESS and AnyTLS fallbacks. Names that the operating system resolver looks
+up are sent by the C library and are not checked; if those packets enter the
+TUN, the dial shoes makes for them is. A WireGuard endpoint has one socket for
+all its peers, so a binding made for one peer serves them all.
+
+The log names what happened, at most once in ten seconds for each kind:
+
+```text
+The route to 198.51.100.10:443 (TCP) leads into shoes' own TUN tun0; dialing it through eth0
+Refused a direct TCP connection to 198.51.100.10:443: its route leads into shoes' own TUN tun0 and no default route avoids it
+```
+
+A lookup that fails after the TUN has started refuses that dial, since one
+refused connection is cheaper than a loop. If the routing table cannot be read
+at all when the TUN starts, shoes warns and dials as before.
+
+Not covered: a second shoes process or other program that forwards back into
+this TUN, and a TUN descriptor that belongs to another network namespace.
+
 ### Managed Linux Desktop Capture
 
 `auto_route: true` gives the shoes process ownership of one nonpersistent TUN,

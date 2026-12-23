@@ -106,7 +106,8 @@ async fn process_connection(
         let peer = connection.remote_address();
         crate::network_tasks::spawn_in(&mut tasks, async move {
             if let Err(e) = process_streams(cloned_resolver, cloned_handler, stream, peer).await {
-                error!("Failed to process streams: {e}");
+                let level = crate::loop_guard::failure_level(&e);
+                log::log!(level, "Failed to process streams: {e}");
             }
         });
     }

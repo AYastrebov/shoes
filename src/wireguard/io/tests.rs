@@ -352,6 +352,7 @@ fn retry_receive_and_skip_send_classify_transient_and_fatal_errors() {
         gate: Arc::new(TxGate::new()),
         receive_errors: AtomicUsize::new(0),
         send_errors: AtomicUsize::new(0),
+        routed: None,
     };
     assert!(socket.retry_receive(&io::Error::from(io::ErrorKind::Interrupted)));
     assert_eq!(socket.receive_errors.load(Ordering::Relaxed), 0);

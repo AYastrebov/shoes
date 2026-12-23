@@ -163,23 +163,38 @@ enum TransportConfig {
         sni_hostname: Option<String>,
         endpoints: Vec<Arc<QuicEndpoint>>,
         next_endpoint_index: AtomicU8,
-        hopping: Option<Box<HoppingEndpoint>>,
+        hopping: Option<crate::config::quic_client::HoppingConfig>,
+        /// For the endpoints opened per connection: hopping, and those the loop guard binds.
+        spec: Box<EndpointSpec>,
         native: bool,
     },
 }
 
 #[derive(Debug)]
-struct HoppingEndpoint {
-    settings: crate::config::quic_client::HoppingConfig,
+struct EndpointSpec {
     obfs: Option<Obfuscation>,
     config: quinn::ClientConfig,
     memory_bytes: usize,
     socket_buffer: usize,
 }
 
-impl HoppingEndpoint {
+impl EndpointSpec {
     fn open(
         &self,
+        address: SocketAddr,
+        bind_interface: Option<String>,
+    ) -> std::io::Result<Arc<QuicEndpoint>> {
+        let socket = new_udp_socket(address.is_ipv6(), bind_interface)?.into_std()?;
+        let socket = wrap_quic_socket(socket, self.socket_buffer, self.obfs.as_ref())?;
+        let mut endpoint =
+            QuicEndpoint::with_abstract_socket(None, socket, self.memory_bytes, None)?;
+        endpoint.set_default_client_config(self.config.clone());
+        Ok(Arc::new(endpoint))
+    }
+
+    fn open_hopping(
+        &self,
+        settings: &crate::config::quic_client::HoppingConfig,
         address: SocketAddr,
         bind_interface: Option<String>,
     ) -> std::io::Result<Arc<QuicEndpoint>> {
@@ -189,7 +204,7 @@ impl HoppingEndpoint {
             let socket = new_udp_socket(address.is_ipv6(), bind_interface.clone())?.into_std()?;
             wrap_quic_socket(socket, socket_buffer, obfs.as_ref())
         });
-        let socket = crate::quic_client::hop::HoppingSocket::new(factory, address, &self.settings)?;
+        let socket = crate::quic_client::hop::HoppingSocket::new(factory, address, settings)?;
         let mut endpoint =
             QuicEndpoint::with_abstract_socket(None, socket, self.memory_bytes, None)?;
         endpoint.set_default_client_config(self.config.clone());
@@ -411,14 +426,12 @@ impl SocketConnectorImpl {
                     sni_hostname,
                     endpoints,
                     next_endpoint_index: AtomicU8::new(0),
-                    hopping: hopping.map(|settings| {
-                        Box::new(HoppingEndpoint {
-                            settings,
-                            obfs,
-                            config: quinn_client_config,
-                            memory_bytes,
-                            socket_buffer: limits.quic_socket_buffer,
-                        })
+                    hopping,
+                    spec: Box::new(EndpointSpec {
+                        obfs,
+                        config: quinn_client_config,
+                        memory_bytes,
+                        socket_buffer: limits.quic_socket_buffer,
                     }),
                     native: is_native,
                 }
@@ -452,6 +465,7 @@ impl SocketConnectorImpl {
             next_endpoint_index,
             sni_hostname,
             hopping,
+            spec,
             native,
         } = &self.transport
         else {
@@ -471,19 +485,31 @@ impl SocketConnectorImpl {
         let domain = sni_hostname.as_deref().unwrap_or(&verification_name);
         let mut last_error = std::io::Error::other("no resolved addresses succeeded");
         for address in addresses {
-            let endpoint = if let Some(hopping) = hopping {
-                match hopping.open(address, self.bind_interface.clone()) {
-                    Ok(endpoint) => endpoint,
-                    Err(error) => {
-                        debug!("QUIC socket creation for {address} failed: {error}");
-                        last_error = error;
-                        continue;
-                    }
+            // The pooled sockets serve every destination, so one that must not
+            // follow the routing table gets a socket of its own.
+            let detour = match &self.bind_interface {
+                Some(_) => Ok(None),
+                None => crate::loop_guard::udp_interface(address, crate::socket_policy::mark()),
+            };
+            let endpoint = detour.and_then(|detour| {
+                let interface = detour.clone().or_else(|| self.bind_interface.clone());
+                if let Some(hopping) = hopping {
+                    spec.open_hopping(hopping, address, interface)
+                } else if detour.is_some() {
+                    spec.open(address, interface)
+                } else {
+                    let index = next_endpoint_index.fetch_add(1, Ordering::Relaxed) as usize
+                        % endpoints.len();
+                    Ok(endpoints[index].clone())
                 }
-            } else {
-                let index =
-                    next_endpoint_index.fetch_add(1, Ordering::Relaxed) as usize % endpoints.len();
-                endpoints[index].clone()
+            });
+            let endpoint = match endpoint {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    debug!("QUIC socket creation for {address} failed: {error}");
+                    last_error = error;
+                    continue;
+                }
             };
             let result = match endpoint.connect(address, domain) {
                 Ok(connecting) if *native => {
@@ -542,7 +568,8 @@ impl SocketConnector for SocketConnectorImpl {
 
                 let stream = connect_tcp_candidates(target_addrs, |address| {
                     let socket = new_tcp_socket(self.bind_interface.clone(), address.is_ipv6())?;
-                    Ok(socket.connect(address))
+                    let bound = self.bind_interface.is_some();
+                    Ok(crate::loop_guard::connect(socket, address, bound))
                 })
                 .await?;
                 if let Err(e) = set_tcp_keepalive(
@@ -583,6 +610,11 @@ impl SocketConnector for SocketConnectorImpl {
 
         let remote_addr = resolve_location(&mut target, resolver).await?;
         let client_socket = new_udp_socket(remote_addr.is_ipv6(), self.bind_interface.clone())?;
+        crate::loop_guard::udp(
+            socket2::SockRef::from(&client_socket),
+            remote_addr,
+            self.bind_interface.is_some(),
+        )?;
 
         // Don't use connect() - wrap in UnconnectedUdpSocket instead.
         // A connected UDP socket filters incoming packets by source address,

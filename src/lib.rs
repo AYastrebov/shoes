@@ -60,6 +60,7 @@ mod http2;
 mod http_handler;
 mod hysteria2_server;
 mod listener_tasks;
+mod loop_guard;
 mod mixed_handler;
 mod naiveproxy;
 mod network_tasks;
