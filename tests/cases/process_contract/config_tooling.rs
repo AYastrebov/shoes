@@ -555,6 +555,6 @@ fn short_version_names_the_awgm_build() {
     let (upstream, build) = version.split_once("-awgm.").expect("X.Y.Z-awgm.N");
     assert_eq!(upstream.split('.').count(), 3);
     assert!(upstream.split('.').all(|part| part.parse::<u64>().is_ok()));
-    // awgm.3 added options and endpoints that the awg-manager module uses.
-    assert!(build.parse::<u64>().unwrap() >= 3);
+    // awgm.4 keeps direct dials out of the TUN, which the awg-manager module relies on.
+    assert!(build.parse::<u64>().unwrap() >= 4);
 }

@@ -74,7 +74,7 @@ time; untracked files are not counted. `+unknown` means no revision was availabl
 All fields are embedded during compilation, not read from the current directory.
 
 Builds from the `awg-manager` branch use the package version `X.Y.Z-awgm.N`, where
-`X.Y.Z` is the upstream release they are based on, such as `shoes 0.3.8-awgm.3`.
+`X.Y.Z` is the upstream release they are based on, such as `shoes 0.3.8-awgm.4`.
 The Clash API `/version` endpoint reports it without the commit suffix. Semantic
 versioning orders this prerelease before `X.Y.Z`, so compare `N` separately when
 requiring a minimum build.
