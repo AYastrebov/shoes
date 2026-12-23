@@ -122,7 +122,7 @@ mod linux {
     use tokio::net::{TcpSocket, TcpStream};
 
     use super::REFUSAL;
-    use super::netlink::{Netlink, Query, Route};
+    use super::netlink::{DefaultRoute, Netlink, Query, Route};
 
     /// How long the default routes and the answers for a long-lived socket are reused.
     const REUSE: Duration = Duration::from_secs(1);
@@ -179,7 +179,7 @@ mod linux {
         tuns: Vec<u32>,
         netlink: Option<Netlink>,
         /// IPv4, IPv6
-        defaults: [Option<(Instant, Vec<u32>)>; 2],
+        defaults: [Option<(Instant, Vec<DefaultRoute>)>; 2],
     }
 
     struct Limited(Mutex<(Option<Instant>, u64)>);
@@ -286,12 +286,12 @@ mod linux {
 
     trait Routes {
         fn route(&mut self, query: &Query) -> io::Result<Option<Route>>;
-        fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<u32>>;
+        fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<DefaultRoute>>;
     }
 
     struct Kernel<'a> {
         netlink: &'a mut Netlink,
-        defaults: &'a mut [Option<(Instant, Vec<u32>)>; 2],
+        defaults: &'a mut [Option<(Instant, Vec<DefaultRoute>)>; 2],
     }
 
     impl Routes for Kernel<'_> {
@@ -299,7 +299,7 @@ mod linux {
             self.netlink.route(query)
         }
 
-        fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<u32>> {
+        fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<DefaultRoute>> {
             let cached = &mut self.defaults[usize::from(ipv6)];
             if let Some((read, routes)) = cached
                 && read.elapsed() < REUSE
@@ -340,7 +340,8 @@ mod linux {
             });
         }
         if query.interface.is_none() {
-            for interface in routes.default_routes(query.destination.is_ipv6())? {
+            for default in routes.default_routes(query.destination.is_ipv6())? {
+                let interface = default.interface;
                 if tuns.contains(&interface) {
                     continue;
                 }
@@ -348,10 +349,12 @@ mod linux {
                     interface: Some(interface),
                     ..query
                 };
-                if routes
-                    .route(&bound)?
-                    .is_some_and(|route| route.interface == interface)
-                {
+                // A default route with a gateway that the bound lookup does not
+                // use is shadowed by a route that rejects, and the answer is the
+                // kernel's guess that the destination is on the link.
+                if routes.route(&bound)?.is_some_and(|route| {
+                    route.interface == interface && (route.gateway || !default.gateway)
+                }) {
                     return Ok(Choice::Instead { tun, interface });
                 }
             }
@@ -735,6 +738,8 @@ mod linux {
             routed: Option<u32>,
             defaults: Vec<u32>,
             bound: Vec<u32>,
+            /// Default routes go through a gateway; `bound` answers use it.
+            gateway: (bool, bool),
             asked_defaults: usize,
         }
 
@@ -744,15 +749,34 @@ mod linux {
                     Some(interface) => Some(interface).filter(|i| self.bound.contains(i)),
                     None => self.routed,
                 };
+                let gateway = self.gateway.1;
                 Ok(interface.map(|interface| Route {
                     interface,
                     source: None,
+                    gateway,
                 }))
             }
 
-            fn default_routes(&mut self, _: bool) -> io::Result<Vec<u32>> {
+            fn default_routes(&mut self, _: bool) -> io::Result<Vec<DefaultRoute>> {
                 self.asked_defaults += 1;
-                Ok(self.defaults.clone())
+                let gateway = self.gateway.0;
+                Ok(self
+                    .defaults
+                    .iter()
+                    .map(|&interface| DefaultRoute { interface, gateway })
+                    .collect())
+            }
+        }
+
+        fn query() -> Query {
+            Query {
+                destination: IpAddr::from([203, 0, 113, 10]),
+                source: None,
+                protocol: 6,
+                source_port: 0,
+                destination_port: 80,
+                mark: 0,
+                interface: None,
             }
         }
 
@@ -761,18 +785,10 @@ mod linux {
                 routed,
                 defaults: defaults.to_vec(),
                 bound: bound.to_vec(),
+                gateway: (false, false),
                 asked_defaults: 0,
             };
-            let query = Query {
-                destination: IpAddr::from([203, 0, 113, 10]),
-                source: None,
-                protocol: 6,
-                source_port: 0,
-                destination_port: 80,
-                mark: 0,
-                interface: None,
-            };
-            let choice = choose(query, &[TUN, 9], &mut table).unwrap();
+            let choice = choose(query(), &[TUN, 9], &mut table).unwrap();
             (choice, table.asked_defaults)
         }
 
@@ -802,6 +818,36 @@ mod linux {
                 assert_eq!(
                     chosen(Some(TUN), defaults, bound).0,
                     Choice::Refused { tun: TUN }
+                );
+            }
+        }
+
+        #[test]
+        fn a_bound_answer_that_passes_over_the_gateway_is_not_taken() {
+            for (gateway, taken) in [
+                ((true, true), true),
+                // A link without a gateway, such as PPPoE or a tunnel.
+                ((false, false), true),
+                ((true, false), false),
+            ] {
+                let mut table = Table {
+                    routed: Some(TUN),
+                    defaults: vec![WAN],
+                    bound: vec![WAN],
+                    gateway,
+                    asked_defaults: 0,
+                };
+                let choice = choose(query(), &[TUN], &mut table).unwrap();
+                assert_eq!(
+                    choice,
+                    if taken {
+                        Choice::Instead {
+                            tun: TUN,
+                            interface: WAN,
+                        }
+                    } else {
+                        Choice::Refused { tun: TUN }
+                    }
                 );
             }
         }
@@ -854,7 +900,8 @@ mod linux {
             let route = netlink.route(&query).unwrap().unwrap();
             assert_eq!(route.interface, loopback);
             assert_eq!(route.source, Some(query.destination));
-            assert!(!netlink.default_routes(false).unwrap().contains(&loopback));
+            let defaults = netlink.default_routes(false).unwrap();
+            assert!(defaults.iter().all(|route| route.interface != loopback));
         }
 
         #[test]

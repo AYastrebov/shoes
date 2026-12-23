@@ -168,7 +168,9 @@ needs no configuration and costs nothing without a TUN.
   static routes, other VPNs and further uplinks are followed as before.
 - If it is, this one socket is bound to the interface of the default route in
   the main routing table. The default routes are read at most once a second.
-- If no default route avoids the TUN, the dial is refused.
+- If no default route avoids the TUN, the dial is refused. This includes a
+  second route that rejects the address, such as an `unreachable` route with a
+  higher metric than the one into the TUN: a bound socket cannot pass it by.
 
 This covers direct TCP and UDP, connections to proxy servers including QUIC
 and WireGuard ones, rule list downloads, URL tests, DNS upstreams, NTP, ACME and

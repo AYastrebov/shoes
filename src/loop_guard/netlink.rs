@@ -16,6 +16,7 @@ const RTA_DST: u16 = 1;
 const RTA_SRC: u16 = 2;
 const RTA_OIF: u16 = 4;
 const RTA_PRIORITY: u16 = 6;
+const RTA_GATEWAY: u16 = 5;
 const RTA_PREFSRC: u16 = 7;
 const RTA_MULTIPATH: u16 = 9;
 const RTA_TABLE: u16 = 15;
@@ -23,6 +24,7 @@ const RTA_MARK: u16 = 16;
 const RTA_IP_PROTO: u16 = 27;
 const RTA_SPORT: u16 = 28;
 const RTA_DPORT: u16 = 29;
+const RTA_VIA: u16 = 18;
 
 const TABLE_DEFAULT: u32 = 253;
 const TABLE_MAIN: u32 = 254;
@@ -66,6 +68,14 @@ pub(super) struct Query {
 pub(super) struct Route {
     pub interface: u32,
     pub source: Option<IpAddr>,
+    /// The route goes through a gateway.
+    pub gateway: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DefaultRoute {
+    pub interface: u32,
+    pub gateway: bool,
 }
 
 pub(super) struct Netlink {
@@ -165,8 +175,8 @@ impl Netlink {
         }
     }
 
-    /// The interfaces of the default routes of the main and default tables, best first.
-    pub(super) fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<u32>> {
+    /// The default routes of the main and default tables, best first.
+    pub(super) fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<DefaultRoute>> {
         self.sequence = self.sequence.wrapping_add(1);
         let mut request = header(
             libc::RTM_GETROUTE,
@@ -189,8 +199,8 @@ impl Netlink {
                 }
                 match i32::from(kind) {
                     libc::NLMSG_DONE => {
-                        found.sort_by_key(|route: &DefaultRoute| (route.table_rank, route.metric));
-                        return Ok(found.into_iter().map(|route| route.interface).collect());
+                        found.sort_by_key(|found: &Found| (found.table_rank, found.metric));
+                        return Ok(found.into_iter().map(|found| found.route).collect());
                     }
                     libc::NLMSG_ERROR => return Err(io::Error::other("route dump refused")),
                     _ if kind == libc::RTM_NEWROUTE => parse_default(body, &mut found),
@@ -409,19 +419,24 @@ fn parse_answer(body: &[u8]) -> Option<Route> {
         match kind {
             RTA_OIF => route.interface = number(value)?,
             RTA_PREFSRC => route.source = address_from(value),
+            RTA_GATEWAY | RTA_VIA => route.gateway = true,
             _ => {}
         }
     }
     (route.interface != 0).then_some(route)
 }
 
-struct DefaultRoute {
+struct Found {
     table_rank: u8,
     metric: u32,
-    interface: u32,
+    route: DefaultRoute,
 }
 
-fn parse_default(body: &[u8], found: &mut Vec<DefaultRoute>) {
+fn has_gateway(data: &[u8]) -> bool {
+    attributes(data).any(|(kind, _)| matches!(kind, RTA_GATEWAY | RTA_VIA))
+}
+
+fn parse_default(body: &[u8], found: &mut Vec<Found>) {
     let Some(message) = body.first_chunk::<ROUTE_MESSAGE>() else {
         return;
     };
@@ -432,18 +447,24 @@ fn parse_default(body: &[u8], found: &mut Vec<DefaultRoute>) {
     let mut table = u32::from(message[4]);
     let mut metric = 0;
     let mut interfaces = Vec::new();
+    let gateway = has_gateway(&body[ROUTE_MESSAGE..]);
     for (kind, value) in attributes(&body[ROUTE_MESSAGE..]) {
         match kind {
             RTA_TABLE => table = number(value).unwrap_or(table),
             RTA_PRIORITY => metric = number(value).unwrap_or(0),
-            RTA_OIF if flags & UNUSABLE == 0 => interfaces.extend(number(value)),
+            RTA_OIF if flags & UNUSABLE == 0 => interfaces
+                .extend(number(value).map(|interface| DefaultRoute { interface, gateway })),
             RTA_MULTIPATH => {
                 let mut next = value;
                 // struct rtnexthop { u16 length; u8 flags; u8 hops; i32 interface }
                 while let Some(hop) = next.first_chunk::<8>() {
                     let length = usize::from(u16::from_ne_bytes([hop[0], hop[1]]));
                     if hop[2] & UNUSABLE == 0 {
-                        interfaces.extend(number(&hop[4..]));
+                        let attributes = next.get(8..length).unwrap_or_default();
+                        interfaces.extend(number(&hop[4..]).map(|interface| DefaultRoute {
+                            interface,
+                            gateway: has_gateway(attributes),
+                        }));
                     }
                     if length < 8 || length > next.len() {
                         break;
@@ -459,10 +480,10 @@ fn parse_default(body: &[u8], found: &mut Vec<DefaultRoute>) {
         TABLE_DEFAULT => 1,
         _ => return,
     };
-    found.extend(interfaces.into_iter().map(|interface| DefaultRoute {
+    found.extend(interfaces.into_iter().map(|route| Found {
         table_rank,
         metric,
-        interface,
+        route,
     }));
 }
 
@@ -534,9 +555,22 @@ mod tests {
         ] {
             parse_default(&body, &mut found);
         }
-        found.sort_by_key(|route| (route.table_rank, route.metric));
-        let order: Vec<u32> = found.iter().map(|route| route.interface).collect();
-        assert_eq!(order, [8, 3, 9]);
+        parse_default(
+            &route(
+                0,
+                UNICAST,
+                0,
+                main,
+                &[(RTA_OIF, 10), (RTA_GATEWAY, 1), (RTA_PRIORITY, 200)],
+            ),
+            &mut found,
+        );
+        found.sort_by_key(|found| (found.table_rank, found.metric));
+        let order: Vec<(u32, bool)> = found
+            .iter()
+            .map(|found| (found.route.interface, found.route.gateway))
+            .collect();
+        assert_eq!(order, [(8, false), (3, false), (10, true), (9, false)]);
     }
 
     #[test]
