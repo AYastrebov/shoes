@@ -1,5 +1,5 @@
-//! The requests the loop guard makes over raw netlink sockets: two for routes
-//! and one for connection tracking.
+//! What the loop guard asks over raw netlink sockets, two requests for routes
+//! and one for connection tracking, and the route and link changes it waits for.
 //!
 //! Only what Linux 3.x and 4.x routers understand is required: a kernel that
 //! does not know an attribute ignores it, and one that refuses a request with
@@ -25,6 +25,9 @@ const RTA_IP_PROTO: u16 = 27;
 const RTA_SPORT: u16 = 28;
 const RTA_DPORT: u16 = 29;
 const RTA_VIA: u16 = 18;
+
+/// `RTMGRP_LINK`, `RTMGRP_IPV4_ROUTE` and `RTMGRP_IPV6_ROUTE`
+const CHANGES: u32 = 1 | 0x40 | 0x400;
 
 const TABLE_DEFAULT: u32 = 253;
 const TABLE_MAIN: u32 = 254;
@@ -113,21 +116,15 @@ impl Netlink {
         })
     }
 
-    /// The route the kernel would take, `None` when it names none.
-    pub(super) fn route(&mut self, query: &Query) -> io::Result<Option<Route>> {
+    /// The route the kernel would take, or the error number it gives instead.
+    pub(super) fn route(&mut self, query: &Query) -> io::Result<Result<Route, i32>> {
         match self.ask_route(query, true)? {
-            Err(libc::EINVAL | libc::EOPNOTSUPP | libc::ERANGE) => {
-                Ok(self.ask_route(query, false)?.ok().flatten())
-            }
-            answer => Ok(answer.ok().flatten()),
+            Err(libc::EINVAL | libc::EOPNOTSUPP | libc::ERANGE) => self.ask_route(query, false),
+            answer => Ok(answer),
         }
     }
 
-    fn ask_route(
-        &mut self,
-        query: &Query,
-        detailed: bool,
-    ) -> io::Result<Result<Option<Route>, i32>> {
+    fn ask_route(&mut self, query: &Query, detailed: bool) -> io::Result<Result<Route, i32>> {
         self.sequence = self.sequence.wrapping_add(1);
         self.send(&route_request(query, detailed, self.sequence))?;
         let mut buffer = [0u8; 4096];
@@ -141,7 +138,7 @@ impl Netlink {
                     libc::NLMSG_ERROR => Ok(Err(body
                         .first_chunk()
                         .map_or(libc::EIO, |code| -i32::from_ne_bytes(*code)))),
-                    _ if kind == libc::RTM_NEWROUTE => Ok(Ok(parse_answer(body))),
+                    _ if kind == libc::RTM_NEWROUTE => Ok(parse_answer(body).ok_or(0)),
                     _ => Err(io::Error::other("unexpected route answer")),
                 };
             }
@@ -485,6 +482,83 @@ fn parse_default(body: &[u8], found: &mut Vec<Found>) {
         metric,
         route,
     }));
+}
+
+/// Announces that links or routes changed. The messages are not read for their
+/// content: whoever waits asks the kernel again.
+pub(super) struct Changes(tokio::io::unix::AsyncFd<OwnedFd>);
+
+impl Changes {
+    /// Every change from now on is kept until [`Changes::next`] takes it.
+    pub(super) fn subscribe() -> io::Result<Self> {
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                libc::NETLINK_ROUTE,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        address.nl_groups = CHANGES;
+        let bound = unsafe {
+            libc::bind(
+                socket.as_raw_fd(),
+                (&raw const address).cast(),
+                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if bound < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the `AsyncFd` owns the descriptor, which stays open with it.
+        let socket = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(socket, tokio::io::Interest::READABLE)
+        };
+        Ok(Self(socket.map_err(io::Error::from)?))
+    }
+
+    /// Returns once something changed since the last call, or may have: a full
+    /// buffer loses messages, which counts as a change.
+    pub(super) async fn next(&self) -> io::Result<()> {
+        loop {
+            let mut ready = self.0.readable().await?;
+            let mut changed = false;
+            let mut buffer = [0u8; 4096];
+            // Bounded, so that a host adding routes without a pause is still answered.
+            for _ in 0..1024 {
+                let length = unsafe {
+                    libc::recv(
+                        self.0.as_raw_fd(),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                        0,
+                    )
+                };
+                if length >= 0 {
+                    changed = true;
+                    continue;
+                }
+                let error = io::Error::last_os_error();
+                match error.raw_os_error() {
+                    Some(libc::ENOBUFS) => changed = true,
+                    Some(libc::EINTR) => {}
+                    Some(libc::EAGAIN) => {
+                        ready.clear_ready();
+                        break;
+                    }
+                    _ => return Err(error),
+                }
+            }
+            if changed {
+                return Ok(());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

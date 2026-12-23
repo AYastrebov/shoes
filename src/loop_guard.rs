@@ -93,6 +93,12 @@ mod other {
         Ok(None)
     }
 
+    pub(crate) fn new_attempt() {}
+
+    pub(crate) async fn await_route() -> io::Result<bool> {
+        Ok(false)
+    }
+
     #[derive(Debug, Default)]
     pub(crate) struct SharedSocket;
 
@@ -114,6 +120,7 @@ mod linux {
     use std::io;
     use std::net::{IpAddr, SocketAddr};
     use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::task::Poll;
     use std::time::{Duration, Instant};
@@ -122,7 +129,7 @@ mod linux {
     use tokio::net::{TcpSocket, TcpStream};
 
     use super::REFUSAL;
-    use super::netlink::{DefaultRoute, Netlink, Query, Route};
+    use super::netlink::{Changes, DefaultRoute, Netlink, Query, Route};
 
     /// How long the default routes and the answers for a long-lived socket are reused.
     const REUSE: Duration = Duration::from_secs(1);
@@ -160,6 +167,42 @@ mod linux {
         netlink: None,
         defaults: [None, None],
     });
+
+    /// How long a first start waits, counted from when its TUN exists, for the
+    /// host to give it routes. The host does so when the device appears, so this
+    /// has to cover a busy router installing its addresses, link and routes;
+    /// nobody has measured that on one. A server that is down never waits.
+    const ROUTE_WAIT: Duration = Duration::from_secs(15);
+    /// How long after a change the kernel is asked, so that a host that installs
+    /// thousands of routes is answered a few times a second, not once for each.
+    const SETTLE: Duration = Duration::from_millis(100);
+    /// Destinations one attempt remembers.
+    const DIALS: usize = 64;
+
+    /// Set while [`FirstStart`] is held, so that a dial otherwise pays a load.
+    static WAITING: AtomicBool = AtomicBool::new(false);
+    static WAIT: Mutex<Option<Wait>> = Mutex::new(None);
+
+    struct Wait {
+        deadline: Instant,
+        changes: Arc<Changes>,
+        /// What the kernel said for each dial of the running attempt.
+        dials: Vec<Dial>,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Dial {
+        query: Query,
+        refused: Option<Refusal>,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Refusal {
+        /// An error number of the route lookup, which the dial would get too.
+        Kernel(i32),
+        /// The route leads into an own TUN and nothing else reaches the destination.
+        Loop,
+    }
 
     static BOUND: Limited = Limited::new();
     static REFUSED: Limited = Limited::new();
@@ -268,7 +311,7 @@ mod linux {
     fn open_netlink() -> io::Result<Netlink> {
         let mut netlink = Netlink::open()?;
         // A system that answers no lookup at all must not have every dial refused.
-        netlink.route(&Query {
+        let _ = netlink.route(&Query {
             destination: IpAddr::from([127, 0, 0, 1]),
             source: None,
             protocol: Protocol::Tcp.number(),
@@ -285,7 +328,7 @@ mod linux {
     }
 
     trait Routes {
-        fn route(&mut self, query: &Query) -> io::Result<Option<Route>>;
+        fn route(&mut self, query: &Query) -> io::Result<Result<Route, i32>>;
         fn default_routes(&mut self, ipv6: bool) -> io::Result<Vec<DefaultRoute>>;
     }
 
@@ -295,7 +338,7 @@ mod linux {
     }
 
     impl Routes for Kernel<'_> {
-        fn route(&mut self, query: &Query) -> io::Result<Option<Route>> {
+        fn route(&mut self, query: &Query) -> io::Result<Result<Route, i32>> {
             self.netlink.route(query)
         }
 
@@ -318,6 +361,10 @@ mod linux {
         AsRouted {
             source: Option<IpAddr>,
         },
+        /// The kernel has no route: the dial fails by itself with `errno`.
+        Unanswered {
+            errno: i32,
+        },
         /// The route leads into `tun`; bind to `interface` instead.
         Instead {
             tun: u32,
@@ -329,9 +376,12 @@ mod linux {
     }
 
     fn choose(query: Query, tuns: &[u32], routes: &mut impl Routes) -> io::Result<Choice> {
-        // No answer means no route: the dial fails by itself and cannot come back.
-        let Some(found) = routes.route(&query)? else {
-            return Ok(Choice::AsRouted { source: None });
+        // Without a route the dial cannot come back. It must not be bound either:
+        // past a route that rejects, an IPv4 socket bound to a device sends
+        // on-link and only times out.
+        let found = match routes.route(&query)? {
+            Ok(found) => found,
+            Err(errno) => return Ok(Choice::Unanswered { errno }),
         };
         let tun = found.interface;
         if !tuns.contains(&tun) {
@@ -352,7 +402,7 @@ mod linux {
                 // A default route with a gateway that the bound lookup does not
                 // use is shadowed by a route that rejects, and the answer is the
                 // kernel's guess that the destination is on the link.
-                if routes.route(&bound)?.is_some_and(|route| {
+                if routes.route(&bound)?.is_ok_and(|route| {
                     route.interface == interface && (route.gateway || !default.gateway)
                 }) {
                     return Ok(Choice::Instead { tun, interface });
@@ -414,9 +464,13 @@ mod linux {
             };
             choose(query, tuns, &mut Kernel { netlink, defaults })
         };
+        if WAITING.load(Ordering::Acquire) {
+            note(query, &choice);
+        }
         let destination = SocketAddr::new(ip, destination.port());
         match choice {
             Ok(Choice::AsRouted { source }) => Ok(Path::Routed { source }),
+            Ok(Choice::Unanswered { .. }) => Ok(Path::Routed { source: None }),
             Ok(Choice::Instead { tun, interface }) => {
                 let (tun, interface) = (name(tun), name(interface));
                 BOUND.log(
@@ -435,6 +489,182 @@ mod linux {
             Err(error) => Err(refuse(format!(
                 "{REFUSAL}{protocol} connection to {destination}: the route lookup failed: {error}"
             ))),
+        }
+    }
+
+    fn note(query: Query, choice: &io::Result<Choice>) {
+        let refused = match choice {
+            Ok(Choice::Unanswered { errno }) => matches!(
+                *errno,
+                libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EACCES | libc::EINVAL
+            )
+            .then_some(Refusal::Kernel(*errno)),
+            Ok(Choice::Refused { .. }) => Some(Refusal::Loop),
+            Ok(Choice::AsRouted { .. } | Choice::Instead { .. }) => None,
+            Err(_) => return,
+        };
+        if let Some(wait) = WAIT.lock().as_mut()
+            && wait.dials.len() < DIALS
+        {
+            wait.dials.push(Dial { query, refused });
+        }
+    }
+
+    /// A dial the configuration bound to an interface is not judged, only
+    /// remembered: a route that rejects refuses it too, at least over IPv6.
+    fn note_bound(socket: &socket2::SockRef<'_>, protocol: Protocol, destination: SocketAddr) {
+        let Some(interface) = socket
+            .device()
+            .ok()
+            .flatten()
+            .and_then(|name| std::ffi::CString::new(name).ok())
+            .map(|name| unsafe { libc::if_nametoindex(name.as_ptr()) })
+            .filter(|interface| *interface != 0)
+        else {
+            return;
+        };
+        let query = Query {
+            destination: destination.ip().to_canonical(),
+            source: None,
+            protocol: protocol.number(),
+            source_port: 0,
+            destination_port: destination.port(),
+            mark: socket.mark().unwrap_or(0),
+            interface: Some(interface),
+        };
+        let choice = {
+            let mut state = STATE.lock();
+            let State {
+                tuns,
+                netlink,
+                defaults,
+            } = &mut *state;
+            let Some(netlink) = netlink else { return };
+            choose(query, tuns, &mut Kernel { netlink, defaults })
+        };
+        note(query, &choice);
+    }
+
+    /// The refusal to wait out after an attempt that made these dials. Routes
+    /// that reject do so whatever else was dialed. `ENETUNREACH` is also what a
+    /// host without that address family says, so it counts only when no dial had
+    /// a route: otherwise a server that is down would be waited for.
+    fn awaited(dials: &[Dial]) -> Option<(Query, Refusal)> {
+        let refused = || {
+            dials
+                .iter()
+                .filter_map(|dial| Some((dial.query, dial.refused?)))
+        };
+        refused()
+            .find(|(_, refusal)| *refusal != Refusal::Kernel(libc::ENETUNREACH))
+            .or_else(|| {
+                refused()
+                    .next()
+                    .filter(|_| dials.iter().all(|dial| dial.refused.is_some()))
+            })
+    }
+
+    /// Whether the kernel now has a way for this dial.
+    fn open(query: Query) -> bool {
+        let mut state = STATE.lock();
+        let State {
+            tuns,
+            netlink,
+            defaults,
+        } = &mut *state;
+        let Some(netlink) = netlink else { return false };
+        *defaults = [None, None];
+        matches!(
+            choose(query, tuns, &mut Kernel { netlink, defaults }),
+            Ok(Choice::AsRouted { .. } | Choice::Instead { .. })
+        )
+    }
+
+    /// Held while the first start of a process with a TUN prepares: a download or
+    /// lookup that a route refused may wait for the host to replace that route.
+    pub(crate) struct FirstStart(());
+
+    impl FirstStart {
+        /// `None` when changes cannot be subscribed to, and every refusal is final.
+        /// To be called once the TUN exists, and before the first dial.
+        pub(crate) fn begin() -> Option<Self> {
+            let changes = Changes::subscribe()
+                .inspect_err(|error| log::debug!("Cannot follow route changes: {error}"))
+                .ok()?;
+            *WAIT.lock() = Some(Wait {
+                deadline: Instant::now() + ROUTE_WAIT,
+                changes: Arc::new(changes),
+                dials: Vec::new(),
+            });
+            WAITING.store(true, Ordering::Release);
+            Some(Self(()))
+        }
+    }
+
+    impl Drop for FirstStart {
+        fn drop(&mut self) {
+            WAITING.store(false, Ordering::Release);
+            *WAIT.lock() = None;
+        }
+    }
+
+    /// Forgets the dials made so far, ahead of an attempt that may be repeated.
+    pub(crate) fn new_attempt() {
+        if let Some(wait) = WAIT.lock().as_mut() {
+            wait.dials.clear();
+        }
+    }
+
+    /// To be called after an attempt failed. `true` once a route that had refused
+    /// one of its dials no longer does; `false` when waiting would not help; the
+    /// refusal as an error when it outlasted the deadline of the first start.
+    pub(crate) async fn await_route() -> io::Result<bool> {
+        let Some((deadline, changes, dials)) = WAIT.lock().as_mut().map(|wait| {
+            let dials = std::mem::take(&mut wait.dials);
+            (wait.deadline, wait.changes.clone(), dials)
+        }) else {
+            return Ok(false);
+        };
+        let Some((first, refusal)) = awaited(&dials) else {
+            return Ok(false);
+        };
+        let gave_up = || {
+            let destination = SocketAddr::new(first.destination, first.destination_port);
+            Err(match refusal {
+                Refusal::Kernel(errno) => {
+                    let error = io::Error::from_raw_os_error(errno);
+                    io::Error::new(
+                        error.kind(),
+                        format!("the route to {destination} is refused: {error}"),
+                    )
+                }
+                Refusal::Loop => io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!(
+                        "the route to {destination} leads into shoes' own TUN and no default route avoids it"
+                    ),
+                ),
+            })
+        };
+        loop {
+            if Instant::now() >= deadline {
+                return gave_up();
+            }
+            match tokio::time::timeout_at(deadline.into(), changes.next()).await {
+                Err(_) => return gave_up(),
+                Ok(Err(error)) => {
+                    log::debug!("Cannot follow route changes: {error}");
+                    return Ok(false);
+                }
+                Ok(Ok(())) => {}
+            }
+            tokio::time::sleep(SETTLE).await;
+            if dials
+                .iter()
+                .any(|dial| dial.refused.is_some() && open(dial.query))
+            {
+                return Ok(true);
+            }
         }
     }
 
@@ -571,6 +801,9 @@ mod linux {
         bound: bool,
     ) -> io::Result<TcpStream> {
         if bound || !active() {
+            if bound && WAITING.load(Ordering::Acquire) {
+                note_bound(&socket2::SockRef::from(&socket), Protocol::Tcp, destination);
+            }
             return socket.connect(destination).await;
         }
         let mark = socket2::SockRef::from(&socket).mark()?;
@@ -613,6 +846,9 @@ mod linux {
         bound: bool,
     ) -> io::Result<Option<OwnFlow>> {
         if bound || !active() {
+            if bound && WAITING.load(Ordering::Acquire) {
+                note_bound(&socket, Protocol::Udp, destination);
+            }
             return Ok(None);
         }
         let port = socket.local_addr()?.as_socket().map_or(0, |a| a.port());
@@ -744,17 +980,19 @@ mod linux {
         }
 
         impl Routes for Table {
-            fn route(&mut self, query: &Query) -> io::Result<Option<Route>> {
+            fn route(&mut self, query: &Query) -> io::Result<Result<Route, i32>> {
                 let interface = match query.interface {
                     Some(interface) => Some(interface).filter(|i| self.bound.contains(i)),
                     None => self.routed,
                 };
                 let gateway = self.gateway.1;
-                Ok(interface.map(|interface| Route {
-                    interface,
-                    source: None,
-                    gateway,
-                }))
+                Ok(interface
+                    .map(|interface| Route {
+                        interface,
+                        source: None,
+                        gateway,
+                    })
+                    .ok_or(libc::EHOSTUNREACH))
             }
 
             fn default_routes(&mut self, _: bool) -> io::Result<Vec<DefaultRoute>> {
@@ -794,12 +1032,21 @@ mod linux {
 
         #[test]
         fn only_a_route_into_an_own_tun_is_changed() {
-            for routed in [None, Some(WAN), Some(OTHER)] {
+            for routed in [WAN, OTHER] {
                 assert_eq!(
-                    chosen(routed, &[WAN], &[WAN]),
+                    chosen(Some(routed), &[WAN], &[WAN]),
                     (Choice::AsRouted { source: None }, 0)
                 );
             }
+            assert_eq!(
+                chosen(None, &[WAN], &[WAN]),
+                (
+                    Choice::Unanswered {
+                        errno: libc::EHOSTUNREACH
+                    },
+                    0
+                )
+            );
             assert_eq!(
                 chosen(Some(TUN), &[9, WAN], &[WAN, 9]).0,
                 Choice::Instead {
@@ -850,6 +1097,25 @@ mod linux {
                     }
                 );
             }
+        }
+
+        #[test]
+        fn a_refusing_route_is_waited_for_and_a_server_that_is_down_is_not() {
+            let dial = |refused| Dial {
+                query: query(),
+                refused,
+            };
+            let kernel = |errno| Some(Refusal::Kernel(errno));
+            let waits = |dials: &[Dial]| awaited(dials).map(|(_, refusal)| refusal);
+            assert_eq!(waits(&[]), None);
+            assert_eq!(waits(&[dial(None)]), None);
+            for errno in [libc::EHOSTUNREACH, libc::EACCES, libc::EINVAL] {
+                assert_eq!(waits(&[dial(None), dial(kernel(errno))]), kernel(errno));
+            }
+            assert_eq!(waits(&[dial(Some(Refusal::Loop))]), Some(Refusal::Loop));
+            let none = kernel(libc::ENETUNREACH);
+            assert_eq!(waits(&[dial(none)]), none);
+            assert_eq!(waits(&[dial(none), dial(None)]), None);
         }
 
         #[test]
@@ -920,7 +1186,7 @@ mod linux {
                 };
                 let started = Instant::now();
                 for _ in 0..100_000 {
-                    netlink.route(&query).unwrap();
+                    let _ = netlink.route(&query).unwrap();
                 }
                 println!(
                     "{destination}: {:.2} us, answer {:?}",

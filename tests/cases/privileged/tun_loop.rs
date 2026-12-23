@@ -17,7 +17,7 @@ const TUN: &str = "shoesloop0";
 const SOCKS: &str = "127.0.0.1:1080";
 /// Low enough that a loop ends quickly and harmlessly.
 const DESCRIPTORS: u32 = 256;
-const PATIENCE: Duration = Duration::from_secs(5);
+pub(super) const PATIENCE: Duration = Duration::from_secs(5);
 
 fn root(program: &str, args: &str) {
     let output = Command::new("sudo")
@@ -32,13 +32,13 @@ fn root(program: &str, args: &str) {
     );
 }
 
-fn ip(args: &str) {
+pub(super) fn ip(args: &str) {
     root("ip", args);
 }
 
-struct Namespaces {
-    router: String,
-    server: String,
+pub(super) struct Namespaces {
+    pub router: String,
+    pub server: String,
 }
 
 impl Drop for Namespaces {
@@ -53,7 +53,7 @@ impl Drop for Namespaces {
 
 /// The router reaches `.10` by its default route and `.20` by a static route
 /// over a second link.
-fn namespaces() -> Namespaces {
+pub(super) fn namespaces() -> Namespaces {
     let id = std::process::id();
     let names = Namespaces {
         router: format!("shoes-loop-r{id}"),

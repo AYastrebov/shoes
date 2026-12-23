@@ -149,6 +149,9 @@ struct PreparedServers {
     /// Host-configured devices by name; closing one would discard the host's addresses and routes.
     #[cfg(target_os = "linux")]
     tun_devices: std::collections::HashMap<String, ExternalTun>,
+    /// Devices a first start made ahead of preparing; see [`early_tun`].
+    #[cfg(target_os = "linux")]
+    early_devices: std::collections::HashMap<String, std::sync::Arc<crate::tun::RetainedDevice>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -158,6 +161,9 @@ struct ExternalTun {
     /// Offload is fixed when the device is opened, so the request identifies the device.
     requested_offload: Option<bool>,
 }
+
+#[cfg(target_os = "linux")]
+mod early_tun;
 
 /// Carries host-configured TUN devices from the running servers into a reload candidate.
 #[cfg(target_os = "linux")]
@@ -326,9 +332,24 @@ async fn prepare_tracking(
     }
     validated.refresh_catalog()?;
     dns::check_interception(&validated.configs, &validated.dns_groups).await?;
-    let mut dns = build_runtime_dns(&validated, previous)
-        .await
-        .map_err(|error| {
+    let dns = loop {
+        crate::loop_guard::new_attempt();
+        let error = match build_runtime_dns(&validated, previous).await {
+            Ok(dns) => break Ok(dns),
+            Err(error) => error,
+        };
+        match crate::loop_guard::await_route().await {
+            Ok(true) => {}
+            Ok(false) => break Err(error),
+            Err(refusal) => {
+                break Err(io::Error::new(
+                    refusal.kind(),
+                    format!("{error}: {refusal}"),
+                ));
+            }
+        }
+    };
+    let mut dns = dns.map_err(|error| {
             let live = resources::limits().quic_memory_bytes;
             let candidate = validated.global_limits.quic_memory_bytes;
             if live == candidate {
@@ -409,6 +430,8 @@ async fn prepare_tracking(
         tun_fds,
         #[cfg(target_os = "linux")]
         tun_devices,
+        #[cfg(target_os = "linux")]
+        early_devices: Default::default(),
     })
 }
 
@@ -633,6 +656,23 @@ impl RunningServers {
                         config.clone(),
                         resolver,
                         open.device,
+                        None,
+                    )
+                    .await?;
+                    self.tun.push(task);
+                    continue;
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(device) = config
+                    .device_name
+                    .as_ref()
+                    .filter(|_| config.device_fd.is_none())
+                    .and_then(|name| prepared.early_devices.get(name))
+                {
+                    let task = crate::tun::start_tun_server_retained(
+                        config.clone(),
+                        resolver,
+                        device.clone(),
                         None,
                     )
                     .await?;
@@ -1010,11 +1050,19 @@ async fn run_inner(
         watches.discovered(paths, recovery, root)
     };
     let topology = network.topology();
+    #[cfg(target_os = "linux")]
+    let mut early_tun = early_tun::open(&configs)?;
     let mut prepared = tokio::select! {
         biased;
         _ = shutdown.recv() => return Ok(()),
         result = lifetime.scope(prepare_tracking(&paths, configs, None, None, &mut discovered, control, &topology)) => result?,
     };
+    #[cfg(target_os = "linux")]
+    if let Some(early) = &mut early_tun {
+        early.waiting = None;
+        prepared.tun_devices.extend(early.external.drain());
+        prepared.early_devices = std::mem::take(&mut early.created);
+    }
     network.prepare_network().await?;
     #[cfg(target_os = "linux")]
     {
@@ -1055,6 +1103,12 @@ async fn run_inner(
         return Err(io::Error::other(format!(
             "managed network activation failed: {error}; shutdown: {cleanup:?}"
         )));
+    }
+    // The stacks hold the devices now; a reload has to be able to make them again.
+    #[cfg(target_os = "linux")]
+    {
+        prepared.early_devices.clear();
+        drop(early_tun);
     }
     println!("Servers ready");
     if let Some(pipe) = ready.take() {

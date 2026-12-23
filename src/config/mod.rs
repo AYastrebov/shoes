@@ -41,6 +41,8 @@ pub use pem::convert_cert_paths;
 pub(crate) use pem::{is_pem_file_path, pem_candidate_dependencies, pem_reload_dependencies};
 pub use resolved::*;
 pub use types::*;
+#[cfg(target_os = "linux")]
+pub(crate) use validate::check_tun_settings;
 #[cfg(unix)]
 pub(crate) use validate::validate_rule_bootstrap;
 pub use validate::{ValidatedConfigs, create_server_configs};

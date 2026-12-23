@@ -15,6 +15,7 @@ use crate::uuid_util::parse_uuid;
 use super::compiler::{self, DraftClient};
 use super::plan_ops;
 use super::resolved::*;
+use super::types::tun::TunRecord;
 
 use super::pem::{embed_optional_pem_from_map, embed_pem_from_map};
 use super::types::{
@@ -2669,14 +2670,9 @@ fn validate_external_tun_names(configs: &[ResolvedConfig]) -> std::io::Result<()
     Ok(())
 }
 
-/// Validates a TUN configuration.
-fn resolve_tun_config(
-    config: TunConfig,
-    client_groups: &compiler::Groups,
-    rule_groups: &HashMap<String, Vec<RuleConfig>>,
-    named_pems: &HashMap<String, String>,
-    global_limits: GlobalLimits,
-) -> std::io::Result<ResolvedTunConfig> {
+/// What can be said about a TUN entry without its rules, DNS and the rest of
+/// the configuration.
+pub(crate) fn check_tun_settings<R, D>(config: &TunRecord<R, D>) -> std::io::Result<()> {
     config.resource_limits.validate()?;
     // Every idle flow holds a socket, a 64 KiB read buffer and its admission slot.
     // A day is far longer than any NAT binding is expected to live.
@@ -2773,6 +2769,18 @@ fn resolve_tun_config(
             ));
         }
     }
+    Ok(())
+}
+
+/// Validates a TUN configuration.
+fn resolve_tun_config(
+    config: TunConfig,
+    client_groups: &compiler::Groups,
+    rule_groups: &HashMap<String, Vec<RuleConfig>>,
+    named_pems: &HashMap<String, String>,
+    global_limits: GlobalLimits,
+) -> std::io::Result<ResolvedTunConfig> {
+    check_tun_settings(&config)?;
 
     let rules = resolve_rules(
         config.rules,

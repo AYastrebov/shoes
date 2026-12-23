@@ -67,6 +67,29 @@ impl RetainedDevice {
         }
     }
 
+    /// Creates a device that shoes configures itself: address, MTU and link up.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn configured(config: &crate::config::TunConfig) -> io::Result<Self> {
+        let mut server = super::TunServerConfig::new()
+            .mtu(config.mtu)
+            .tcp_enabled(config.tcp_enabled);
+        server.tun_name = config.device_name.clone();
+        server.address = config.address;
+        server.netmask = config.netmask;
+        server.destination = config.destination;
+        server.segmentation_offload = config.segmentation_offload;
+        if let Some(packet_information) = config.packet_information {
+            server.packet_information = packet_information;
+        }
+        let (fd, offload) = super::create_device(&server, server.offload_enabled()?)?;
+        Ok(Self { fd, offload })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
+    }
+
     pub(super) fn duplicate(&self) -> io::Result<OwnedFd> {
         self.fd.try_clone()
     }

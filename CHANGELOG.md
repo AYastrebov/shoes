@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- On Linux, the first start of a configuration with a TUN opens the device before it fetches remote rule lists, and waits up to 15 seconds for the host to replace a route that refuses a download. See [starting behind routes that reject](https://shoes-rs.github.io/config/tun/#starting-behind-routes-that-reject).
 - A dial of shoes that a netfilter mark or rule redirects back into its TUN is recognized by its source address and port and refused, for TCP and UDP. See [redirection by a firewall](https://shoes-rs.github.io/config/tun/#redirection-by-a-firewall).
 - On Linux, a connection that shoes dials without a tunnel no longer returns through shoes' own TUN. When the route to the destination leads there, the socket is bound to the interface of the default route, or the dial is refused when there is none. All other routing is unchanged. See [direct dials and routes into the TUN](https://shoes-rs.github.io/config/tun/#direct-dials-and-routes-into-the-tun).
 - Remote and local rule sources accept a `name`. Logs, errors and the controller call a source by it instead of an internal hash or cache path; an unnamed remote source is shown by its origin and a short hash, never by the rest of its URL. See [names in logs](https://shoes-rs.github.io/routing/remote-sources/#names-in-logs).

@@ -152,6 +152,29 @@ With `segmentation_offload` omitted, a kernel without offload support makes
 shoes reopen the device once at startup; set it to `false` on such kernels so
 the interface appears only once.
 
+### Starting Behind Routes That Reject
+
+A host can refuse its routed addresses while the TUN they lead into does not
+exist. Remote rule lists are fetched before shoes serves, so on Linux the first
+start of a configuration with a TUN opens the device first, and brings it up if
+shoes configures it. With `external_configuration` the link and the routes are
+the host's to set when it sees the device.
+
+When a list download, or the lookup of a DNS upstream given by name, is refused
+by an `unreachable`, `prohibit` or `blackhole` route, or by the lack of any
+route, shoes waits for the kernel to announce a route or link change and tries
+again once the route no longer refuses. The whole first start waits at most 15
+seconds from when the device exists, then fails as it would have. A server that
+does not answer or closes the connection is not waited for. Reloads, later
+downloads and configurations without a TUN do not wait. A device with
+`auto_route` is made later, as before.
+
+Nothing reads the device until the lists are loaded: what arrives meanwhile
+waits in the kernel's device queue, of bounded length, and the rest is dropped.
+It goes through the rules once shoes serves. A device shoes made is removed if
+the start fails. Queries of the system resolver are not observed, so a system
+resolver behind such a route still fails the start.
+
 ### Direct Dials and Routes Into the TUN
 
 A route that leads into a TUN of shoes applies to shoes' own connections too.

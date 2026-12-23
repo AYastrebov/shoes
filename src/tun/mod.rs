@@ -85,6 +85,27 @@ use packet::PacketBuffer;
 use tcp_stack_direct::{PACKET_QUEUE_CAPACITY, TcpStackDirect};
 use udp_manager::TunUdpManager;
 
+/// Creates the device `config` describes, without transmit offload when offload
+/// was not asked for and the kernel refuses it. Returns whether it has offload.
+fn create_device(config: &TunServerConfig, offload: bool) -> std::io::Result<(OwnedFd, bool)> {
+    let create = |offload| -> std::io::Result<OwnedFd> {
+        let device = config.create_device(offload)?;
+        #[cfg(target_os = "linux")]
+        if offload {
+            offload::configure(device.as_raw_fd())?;
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(device.into_raw_fd()) })
+    };
+    match create(offload) {
+        Ok(fd) => Ok((fd, offload)),
+        Err(error) if offload && config.segmentation_offload.is_none() => {
+            log::warn!("TUN transmit offload unavailable: {error}; using ordinary packets");
+            Ok((create(false)?, false))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 struct RetainedIngress {
     device: Arc<RetainedDevice>,
     tcp_admission: Option<Arc<Semaphore>>,
@@ -149,22 +170,7 @@ async fn run_tun_server_inner(
         };
         (fd, false)
     } else {
-        let create = |offload| -> std::io::Result<OwnedFd> {
-            let device = config.create_device(offload)?;
-            #[cfg(target_os = "linux")]
-            if offload {
-                offload::configure(device.as_raw_fd())?;
-            }
-            Ok(unsafe { OwnedFd::from_raw_fd(device.into_raw_fd()) })
-        };
-        match create(offload) {
-            Ok(fd) => (fd, offload),
-            Err(error) if offload && config.segmentation_offload.is_none() => {
-                log::warn!("TUN transmit offload unavailable: {error}; using ordinary packets");
-                (create(false)?, false)
-            }
-            Err(error) => return Err(error),
-        }
+        create_device(&config, offload)?
     };
 
     // Held while the server runs: direct dials are kept out of this device.

@@ -79,17 +79,31 @@ pub(crate) async fn prepare(
     }
     for source in missing {
         log::info!("Bootstrapping remote rules {}", source.label());
-        let downloaded = download_source(
-            &source,
-            None,
-            &dns,
-            global,
-            Limits::default(),
-            &mut http::DownloadState::default(),
-            budget.charged_bytes(),
-        )
-        .await
-        .map_err(|error| {
+        // At the first start a route may refuse the download until the host
+        // replaces it; see `loop_guard::await_route`.
+        let downloaded = loop {
+            crate::loop_guard::new_attempt();
+            let error = match download_source(
+                &source,
+                None,
+                &dns,
+                global,
+                Limits::default(),
+                &mut http::DownloadState::default(),
+                budget.charged_bytes(),
+            )
+            .await
+            {
+                Ok(downloaded) => break Ok(downloaded),
+                Err(error) => error,
+            };
+            match crate::loop_guard::await_route().await {
+                Ok(true) => {}
+                Ok(false) => break Err(error),
+                Err(refusal) => break Err(refusal),
+            }
+        };
+        let downloaded = downloaded.map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
