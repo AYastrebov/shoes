@@ -42,6 +42,10 @@ mod remote_rules;
 mod ready_fd;
 
 #[cfg(unix)]
+#[path = "cases/process_contract/reload_lines.rs"]
+mod reload_lines;
+
+#[cfg(unix)]
 #[path = "cases/process_contract/clash_api.rs"]
 mod clash_api;
 
