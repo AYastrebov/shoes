@@ -109,7 +109,7 @@ A source may carry a `name`: 1 to 64 ASCII letters, digits, `.`, `_` or `-`.
   action: block
 ```
 
-Logs and errors
+Logs, errors and the [controller](/routing/clash-controller/#rule-set-address-ranges)
 call a source by its `name`, which makes a message readable. A name is printed as
 written, so it must not hold a secret. A name stands for one source: the same URL
 or path, `code`, `attributes` and `behavior`. Using it for two, or giving one

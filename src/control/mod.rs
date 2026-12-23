@@ -7,6 +7,7 @@ pub mod interrupt;
 pub mod logs;
 pub(crate) mod probes;
 pub mod reload;
+pub(crate) mod rule_sets;
 pub mod rules;
 pub mod runtime;
 pub mod selection;

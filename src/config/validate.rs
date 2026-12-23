@@ -44,6 +44,8 @@ pub struct ValidatedConfigs {
     pub(crate) rule_cache_dir: Option<std::path::PathBuf>,
     /// Remote rule sets that an offline check accepted without their content.
     pub(crate) unchecked_rule_sets: Vec<String>,
+    /// Sources the routing rules use, for the controller.
+    pub(crate) rule_sets: Vec<crate::control::rule_sets::RuleSet>,
 }
 
 impl ValidatedConfigs {
@@ -524,6 +526,7 @@ fn create_validated(
         remote_rules,
         rule_cache_dir,
         unchecked_rule_sets: Vec::new(),
+        rule_sets: Vec::new(),
     };
     validate_wireguard_dns(&validated)?;
     #[cfg(unix)]
@@ -540,6 +543,13 @@ fn create_validated(
             })
         })
         .transpose()?;
+    let mut used = HashSet::new();
+    for rule in super::resolved_visit::rules(&validated.configs) {
+        if let Some(predicate) = &rule.criteria.compiled {
+            predicate.reach(&mut used);
+        }
+    }
+    validated.rule_sets = compiler.rule_sets(&used);
     Ok((validated, compiler.unchecked.take().unwrap_or_default()))
 }
 

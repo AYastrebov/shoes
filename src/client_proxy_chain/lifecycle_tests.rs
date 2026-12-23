@@ -102,6 +102,7 @@ fn build(
             rules: Vec::new(),
             probes: crate::control::probes::ProbeState::new(resolver, Vec::new()),
             leaf_udp_support: Default::default(),
+            rule_sets: Default::default(),
         }),
         chain,
     )

@@ -34,6 +34,13 @@ pub enum Names {
 }
 
 impl Names {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Small(names) => names.len(),
+            Self::Indexed(names) => names.len(),
+        }
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         match self {
             Self::Small(names) => names.iter().map(|name| name.len() + 32).sum(),

@@ -339,6 +339,64 @@ by [network recovery](/config/tun/#managed-linux-desktop-capture) is counted whe
 completes. A process that exits, for example after a failed rollback, reports
 nothing.
 
+## Rule-set address ranges
+
+shoes downloads rule lists itself, so a program that routes addresses into a TUN
+with static routes cannot read them from a file. Two shoes-specific endpoints
+report the destination addresses of each rule set in use: a source that a routing
+rule refers to, local or remote. Addresses written directly into a rule
+(`ip_cidr`, `masks`) are not rule sets and are not listed. Both endpoints use the
+same authentication as the others.
+
+`GET /shoes/rule-sets` returns every set with its ranges:
+
+```json
+{
+  "revision": "5f0c2a9d0f1c4e0b8a7d6c5b4a392817",
+  "ruleSets": [
+    {
+      "name": "ads",
+      "revision": "0b7d1f3a9c2e4856a1d0e9f8c7b6a594",
+      "omitted": 2,
+      "ipv4": ["10.0.0.0/24", "203.0.113.7/32"],
+      "ipv6": ["2001:db8::/32"]
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | The source's [name](/routing/remote-sources/#names-in-logs): its `name`, or else `scheme://host[:port]/...#<8 hex>` for a remote source, or else its absolute path. |
+| `code`, `attributes` | Present for DAT sources that select them, in lower case. One file can appear once per selection, so match on `name`, `code` and `attributes`. |
+| `revision` (of a set) | Changes when its `ipv4`, `ipv6` or `omitted` change. |
+| `revision` (top) | Changes when any set's revision, or the list of sets, changes. |
+| `ipv4`, `ipv6` | The set's destination addresses, merged into the fewest prefixes. A single address is `/32` or `/128`. |
+| `omitted` | Entries left out because they are not a destination address alone: each domain, suffix, keyword, regular expression, port range and source range, and each rule that combines conditions (such as an address with a port) or inverts one, counted once. |
+
+The ranges are what the set holds, whatever the rule that uses it does with them:
+a `not`, a port or a rule order around the set is not applied.
+
+`GET /shoes/rule-sets/changes` is a WebSocket, or without an upgrade a stream of
+one JSON object per line, like `/traffic`. It sends the current list as soon as it
+is opened, and again every time the top `revision` changes: after a refresh that
+changed a list, or a reload. Each message has no ranges:
+
+```json
+{"revision":"5f0c2a9d0f1c4e0b8a7d6c5b4a392817","ruleSets":[{"name":"ads","revision":"0b7d1f3a9c2e4856a1d0e9f8c7b6a594"}]}
+```
+
+To follow the lists, open the stream and, for each message whose `revision` differs
+from that of the last `GET` answer, read `GET /shoes/rule-sets` again. A change
+cannot fall between reading and subscribing: the first message states the current
+revision. Messages report the latest state, so several quick changes can arrive as
+one. After a lost connection or a restart of shoes, open the stream again.
+Revisions depend only on content and survive restarts. A rejected reload changes
+nothing. The stream counts toward the limit of 16 subscriptions.
+
+No ranges are stored for these endpoints; they are read from the loaded rules on
+each request. A response is limited to 32 MiB.
+
 ## API behavior
 
 Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,

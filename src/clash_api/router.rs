@@ -76,8 +76,9 @@ async fn dispatch(
 ) -> Response<Body> {
     let segments = segments(request.uri().path());
     let supported_stream = segments.as_ref().is_ok_and(|parts| {
-        parts.len() == 1
-            && ["connections", "traffic", "memory", "logs"].contains(&parts[0].as_str())
+        parts == &["shoes", "rule-sets", "changes"]
+            || parts.len() == 1
+                && ["connections", "traffic", "memory", "logs"].contains(&parts[0].as_str())
     });
     let websocket = request.method() == Method::GET
         && supported_stream
@@ -118,7 +119,7 @@ async fn dispatch(
     if !is_subscription {
         return route(request.method(), &parts, &query, &body, state).await;
     }
-    let subscription = match streams::Subscription::parse(&parts[0], &query) {
+    let subscription = match streams::Subscription::parse(&parts.join("/"), &query) {
         Ok(subscription) => subscription,
         Err(error_value) => return error(StatusCode::BAD_REQUEST, &error_value.to_string()),
     };
@@ -248,6 +249,20 @@ async fn route(
                 .await
             {
                 Ok(()) => no_content(),
+                Err(error_value) => io_error(error_value),
+            }
+        }
+        (&Method::GET, ["shoes", "rule-sets"]) => {
+            let generation = generation.clone();
+            let answer = crate::control::rule_sets::render(state.snapshots.clone(), move || {
+                super::json_bytes(&generation.rule_sets.ranges())
+            })
+            .await;
+            match answer {
+                Ok(bytes) => Response::builder()
+                    .header("content-type", "application/json")
+                    .body(full(bytes))
+                    .unwrap(),
                 Err(error_value) => io_error(error_value),
             }
         }

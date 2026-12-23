@@ -1,5 +1,6 @@
 mod compile;
 mod config;
+pub(crate) mod destinations;
 pub mod domain;
 pub mod ip;
 

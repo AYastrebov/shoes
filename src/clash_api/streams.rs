@@ -144,6 +144,7 @@ pub enum Kind {
     Traffic,
     Memory,
     Logs,
+    RuleSets,
 }
 
 pub struct Subscription {
@@ -161,6 +162,7 @@ impl Subscription {
             "traffic" => Kind::Traffic,
             "memory" => Kind::Memory,
             "logs" => Kind::Logs,
+            "shoes/rule-sets/changes" => Kind::RuleSets,
             _ => return Err(invalid()),
         };
         let interval: u64 = query
@@ -202,6 +204,8 @@ struct Source {
     logs: Option<tokio::sync::broadcast::Receiver<crate::control::logs::LogEvent>>,
     interval: tokio::time::Interval,
     snapshots: Arc<tokio::sync::Semaphore>,
+    activated: watch::Receiver<()>,
+    rule_sets_revision: Option<String>,
 }
 
 impl Source {
@@ -215,7 +219,11 @@ impl Source {
             matches!(subscription.kind, Kind::Logs).then(|| state.runtime.logs.sender.subscribe());
         let mut samples = state.samples.clone();
         samples.borrow_and_update();
+        // Subscribed before the first read, so no activation falls between them.
+        let activated = state.runtime.activated.subscribe();
         Self {
+            activated,
+            rule_sets_revision: None,
             runtime: state.runtime.clone(),
             first: true,
             last_sequence: 0,
@@ -270,6 +278,30 @@ impl Source {
                     }
                 }
             }
+            Kind::RuleSets => loop {
+                if !std::mem::take(&mut self.first) {
+                    self.activated.changed().await.map_err(io::Error::other)?;
+                }
+                let Ok(generation) = self.runtime.generation() else {
+                    continue;
+                };
+                let known = self.rule_sets_revision.clone();
+                let (revision, notice) =
+                    crate::control::rule_sets::render(self.snapshots.clone(), move || {
+                        let revision = generation.rule_sets.revision();
+                        let notice = if known.as_ref() == Some(&revision) {
+                            None
+                        } else {
+                            Some(json_bytes(&generation.rule_sets.summary())?)
+                        };
+                        Ok((revision, notice))
+                    })
+                    .await?;
+                self.rule_sets_revision = Some(revision);
+                if let Some(notice) = notice {
+                    return Ok(notice);
+                }
+            },
             Kind::Traffic | Kind::Memory => {
                 if std::mem::take(&mut self.first) && matches!(self.subscription.kind, Kind::Memory)
                 {

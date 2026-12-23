@@ -758,6 +758,42 @@ pub fn load(configs: &mut [Config], compiler: &mut Compiler) -> io::Result<()> {
     Ok(())
 }
 
+impl Compiler {
+    /// The loaded sources whose condition is among `used`, by name.
+    pub(crate) fn rule_sets(
+        &self,
+        used: &std::collections::HashSet<*const Predicate>,
+    ) -> Vec<crate::control::rule_sets::RuleSet> {
+        let mut sets: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|(_, predicate)| used.contains(&Arc::as_ptr(predicate)))
+            .map(|(key, predicate)| {
+                let labelling = SourceKey {
+                    path: key.path.clone(),
+                    format: Format::Srs,
+                    behavior: key.behavior,
+                    code: key.code.clone(),
+                    attributes: key.attributes.clone(),
+                };
+                let name = self
+                    .labels
+                    .get(&labelling)
+                    .cloned()
+                    .unwrap_or_else(|| key.path.display().to_string());
+                crate::control::rule_sets::RuleSet::new(
+                    name,
+                    key.code.clone(),
+                    key.attributes.clone(),
+                    predicate.clone(),
+                )
+            })
+            .collect();
+        sets.sort_by(|a, b| a.identity().cmp(&b.identity()));
+        sets
+    }
+}
+
 fn label(source: &RuleSource<impl Sized>, compiler: &Compiler) -> String {
     compiler
         .labels

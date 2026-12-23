@@ -115,6 +115,7 @@ fn url_test_deep_udp_selection_survives_dashboard_reads() {
     let generation = crate::control::runtime::Generation {
         id: 1,
         leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog).unwrap(),
+        rule_sets: Default::default(),
         catalog,
         rules: Vec::new(),
         probes: crate::clash_api::probes::ProbeState::new(resolver, Vec::new()),
@@ -172,6 +173,7 @@ fn nonterminal_url_test_udp_selection_survives_dashboard_reads() {
     let generation = crate::control::runtime::Generation {
         id: 1,
         leaf_udp_support: crate::clash_api::dto::leaf_udp_support(&catalog).unwrap(),
+        rule_sets: Default::default(),
         catalog,
         rules: Vec::new(),
         probes: crate::clash_api::probes::ProbeState::new(resolver, Vec::new()),

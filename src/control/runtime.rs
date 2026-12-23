@@ -20,6 +20,7 @@ pub struct Generation {
     pub rules: Vec<serde_json::Value>,
     pub probes: super::probes::ProbeState,
     pub leaf_udp_support: std::collections::HashMap<String, bool>,
+    pub(crate) rule_sets: super::rule_sets::RuleSets,
 }
 
 pub struct ControlRuntime {
@@ -32,6 +33,8 @@ pub struct ControlRuntime {
     pub probes: Arc<tokio::sync::Semaphore>,
     pub logs: Arc<super::logs::LogHub>,
     pub reload: RwLock<super::reload::ReloadStatus>,
+    /// Marked each time an activation settles, accepted or rolled back.
+    pub(crate) activated: tokio::sync::watch::Sender<()>,
     active: RwLock<Option<Arc<Generation>>>,
     probe_epoch: RwLock<CancellationToken>,
     next_generation: AtomicU64,
@@ -96,6 +99,7 @@ impl ControlService {
             )),
             logs: Arc::new(super::logs::LogHub::new()),
             reload: Default::default(),
+            activated: tokio::sync::watch::Sender::new(()),
             active: RwLock::new(None),
             probe_epoch: RwLock::new(CancellationToken::new()),
             next_generation: AtomicU64::new(1),
@@ -298,6 +302,7 @@ async fn run_owner(
                 if let Some(runtime) = runtime.upgrade() {
                     let generation = runtime.generation();
                     runtime.activating.store(false, Ordering::Release);
+                    runtime.activated.send_replace(());
                     if let Ok(generation) = generation
                         && !generation.catalog.selection.automatic.0.is_empty()
                     {
@@ -415,6 +420,7 @@ mod tests {
                 Vec::new(),
             ),
             leaf_udp_support: Default::default(),
+            rule_sets: Default::default(),
         })
     }
 

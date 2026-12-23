@@ -2492,3 +2492,158 @@ async fn fallback_closes_connections_of_a_failed_member_and_no_others() {
     process.signal(libc::SIGTERM);
     assert!(process.exit().await.success());
 }
+
+#[tokio::test]
+async fn rule_set_ranges_are_reported_and_every_change_is_announced() {
+    async fn serve(origin: &TcpListener, body: &str) {
+        timeout(Duration::from_secs(8), async {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+    // Ranges that merge, one that is a name and one that also needs a port.
+    let first = r#"{"version":1,"rules":[{"ip_cidr":["10.0.0.0/25","2001:db8::/33"]},{"ip_cidr":["10.0.0.128/25","2001:db8:8000::/33"]},{"domain":["a.example","b.example"]},{"ip_cidr":["192.0.2.0/24"],"port":[80]}]}"#;
+    let second =
+        r#"{"version":1,"rules":[{"ip_cidr":["10.0.0.1/32","10.0.0.2/31","10.0.0.4/32"]}]}"#;
+
+    let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let config = directory.path().join("config.yaml");
+    std::fs::write(
+        directory.path().join("local.json"),
+        r#"{"version":1,"rules":[{"ip_cidr":["198.51.100.7/32"]}]}"#,
+    )
+    .unwrap();
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/SECRET-PATH/list.json?token=SECRETTOKEN",
+        origin.local_addr().unwrap()
+    );
+    let controller = available_address();
+    let inbound = available_address();
+    let write = |local: bool| {
+        // The second configuration also drops the remote list's name.
+        let mut rules = vec![
+            json!({"name":"remote-list","url":url,"update_interval":"1s",
+            "download":{"client_chain":"direct","bootstrap_url":"system"},"action":"block"}),
+        ];
+        if !local {
+            rules[0].as_object_mut().unwrap().remove("name");
+        }
+        if local {
+            rules.push(json!({"name":"local-list","path":"local.json","action":"block"}));
+        }
+        // Neither of these is a rule set.
+        rules.push(json!({"masks":"203.0.113.0/24","action":"block"}));
+        rules.push(json!({"masks":"0.0.0.0/0","action":"allow"}));
+        std::fs::write(
+            &config,
+            json!([
+                {"clash_api_address":controller.to_string(),"secret":SECRET},
+                {"address":inbound.to_string(),"protocol":{"type":"socks"},"rules":rules}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write(true);
+    let mut process = Process::start(&config, &[]);
+    serve(&origin, first).await;
+    process.wait_for("Servers ready").await;
+
+    let (status, answer) = api(controller, "GET", "/shoes/rule-sets", Value::Null).await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(!answer.to_string().contains("SECRET"), "{answer}");
+    let sets = answer["ruleSets"].as_array().unwrap();
+    assert_eq!(sets.len(), 2, "{answer}");
+    assert_eq!(sets[0]["name"], "local-list");
+    assert_eq!(sets[0]["ipv4"], json!(["198.51.100.7/32"]));
+    assert_eq!(sets[0]["omitted"], 0);
+    assert_eq!(sets[1]["name"], "remote-list");
+    assert_eq!(sets[1]["ipv4"], json!(["10.0.0.0/24"]));
+    assert_eq!(sets[1]["ipv6"], json!(["2001:db8::/32"]));
+    // Two names, and one compound rule.
+    assert_eq!(sets[1]["omitted"], 3);
+    let summary = |answer: &Value| {
+        json!({"revision":answer["revision"],"ruleSets":answer["ruleSets"].as_array().unwrap()
+            .iter().map(|set| json!({"name":set["name"],"revision":set["revision"]}))
+            .collect::<Vec<_>>()})
+    };
+
+    let mut changes = websocket_path(controller, "/shoes/rule-sets/changes").await;
+    assert_eq!(frame(&mut changes).await, summary(&answer));
+
+    // An unchanged download announces nothing; a changed one is announced.
+    serve(&origin, first).await;
+    assert!(
+        timeout(Duration::from_millis(500), changes.next())
+            .await
+            .is_err()
+    );
+    serve(&origin, second).await;
+    process.wait_for("Servers ready").await;
+    let announced = frame(&mut changes).await;
+    let (_, changed) = api(controller, "GET", "/shoes/rule-sets", Value::Null).await;
+    assert_eq!(announced, summary(&changed));
+    assert_ne!(changed["revision"], answer["revision"]);
+    assert_eq!(changed["ruleSets"][0], answer["ruleSets"][0]);
+    assert_eq!(
+        changed["ruleSets"][1]["ipv4"],
+        json!(["10.0.0.1/32", "10.0.0.2/31", "10.0.0.4/32"])
+    );
+    assert_eq!(changed["ruleSets"][1]["ipv6"], json!([]));
+
+    // So is a reload that drops a set.
+    write(false);
+    process.wait_for("Servers ready").await;
+    let reloaded = frame(&mut changes).await;
+    assert_eq!(reloaded["ruleSets"].as_array().unwrap().len(), 1);
+    let unnamed = reloaded["ruleSets"][0]["name"].as_str().unwrap();
+    let base = format!("http://{}/...#", origin.local_addr().unwrap());
+    assert!(
+        unnamed.starts_with(&base) && unnamed.len() == base.len() + 8,
+        "{unnamed}"
+    );
+    let (_, answer) = api(controller, "GET", "/shoes/rule-sets", Value::Null).await;
+    assert_eq!(answer["ruleSets"][0]["name"], unnamed);
+    assert!(!answer.to_string().contains("SECRET"), "{answer}");
+
+    // A later subscriber gets the current list first, over plain HTTP too.
+    let mut stream = TcpStream::connect(controller).await.unwrap();
+    stream
+        .write_all(format!("GET /shoes/rule-sets/changes HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {SECRET}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut received = String::new();
+    timeout(Duration::from_secs(3), async {
+        while !received.contains("}]}\n") {
+            let mut bytes = [0; 1024];
+            let length = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(length, 0, "{received}");
+            received.push_str(std::str::from_utf8(&bytes[..length]).unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        received.contains(reloaded["revision"].as_str().unwrap()),
+        "{received}"
+    );
+
+    for path in ["/shoes/rule-sets", "/shoes/rule-sets/changes"] {
+        let stream = TcpStream::connect(controller).await.unwrap();
+        let (status, _, _) = request_io(stream, "GET", path, Value::Null, &[]).await;
+        assert_eq!(status, 401, "{path}");
+    }
+    process.signal(libc::SIGTERM);
+    assert!(process.exit().await.success());
+}

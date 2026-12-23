@@ -199,6 +199,7 @@ mod tests {
         let generation = Generation {
             id: 1,
             leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
+            rule_sets: Default::default(),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
@@ -251,6 +252,7 @@ mod tests {
         let generation = Generation {
             id: 1,
             leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
+            rule_sets: Default::default(),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
@@ -296,6 +298,7 @@ mod tests {
         let generation = Generation {
             id: 1,
             leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
+            rule_sets: Default::default(),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
@@ -343,6 +346,7 @@ mod tests {
         let generation = Generation {
             id: 1,
             leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
+            rule_sets: Default::default(),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
