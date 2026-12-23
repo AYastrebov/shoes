@@ -134,6 +134,22 @@ Refused a direct TCP connection to 198.51.100.10:443: its route leads into shoes
 TUN 启动后如果某次查询失败，该拨号会被拒绝，因为拒绝一个连接的代价小于形成环路。如果 TUN
 启动时根本无法读取路由表，shoes 会发出警告，并按原方式拨号。
 
+#### 防火墙重定向
+
+`OUTPUT` 链中的 netfilter 规则（例如设置标记的规则）可以在上述查询之后改变拨号的走向。
+因此 shoes 还会记录每个未绑定拨号的源地址和端口，对携带相同源地址和端口、且目标相同的
+新 TUN 连接予以拒绝，TCP 和 UDP 均适用。仅凭源地址是不够的：把客户端伪装（masquerade）
+后送入 TUN 的路由器，会让所有客户端都带上 TUN 的地址。如果源地址在途中被转换过，shoes
+会向连接跟踪（`nf_conntrack_netlink`）查询原始地址。客户端的连接永远不会匹配，因为没有
+任何客户端能同时拥有 shoes 所持套接字的地址和端口。
+
+```text
+Refused a direct TCP connection to 198.51.100.20:443: shoes' own dial came back into its TUN; a firewall mark or rule sends it there
+```
+
+该拨号按连接被拒绝处理，并照此记录日志。没有连接跟踪时，源地址同时被转换过的重定向拨号
+无法识别；QUIC 端口跳跃连接在第一个端口之后的部分也无法识别。
+
 不覆盖：把流量再转发回本 TUN 的另一个 shoes 进程或其他程序，以及属于其他网络命名空间的
 TUN 文件描述符。
 

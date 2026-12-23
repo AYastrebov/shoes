@@ -1,6 +1,6 @@
 //! What shoes dials without a tunnel must not come back through its own TUN.
 //!
-//! Needs root in a fresh network namespace, so the test creates two, runs
+//! Needs iptables, and root in a fresh network namespace, so the test creates two, runs
 //! itself again inside one of them and leaves the host's routes alone.
 //! Run with --features privileged-tests --test privileged tun_loop:: -- --test-threads=1.
 
@@ -19,17 +19,21 @@ const SOCKS: &str = "127.0.0.1:1080";
 const DESCRIPTORS: u32 = 256;
 const PATIENCE: Duration = Duration::from_secs(5);
 
-fn ip(args: &str) {
+fn root(program: &str, args: &str) {
     let output = Command::new("sudo")
-        .args(["-n", "ip"])
+        .args(["-n", program])
         .args(args.split_whitespace())
         .output()
         .unwrap();
     assert!(
         output.status.success(),
-        "ip {args}: {}",
+        "{program} {args}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn ip(args: &str) {
+    root("ip", args);
 }
 
 struct Namespaces {
@@ -264,6 +268,70 @@ fn udp(address: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// The mark of the clients that [`marked_dials`] sends into the TUN.
+const CLIENT: libc::c_int = 5;
+
+/// A client of the TUN that the firewall below leaves alone.
+fn marked_client(kind: socket2::Type, address: &str) -> io::Result<socket2::Socket> {
+    let address = SocketAddr::new(address.parse().unwrap(), 7000);
+    let socket = socket2::Socket::new(socket2::Domain::for_address(address), kind, None)?;
+    socket.set_mark(CLIENT as u32)?;
+    socket.connect_timeout(&address.into(), PATIENCE)?;
+    Ok(socket)
+}
+
+fn marked_tcp(address: &str) -> io::Result<()> {
+    echoed(marked_client(socket2::Type::STREAM, address)?.into())
+}
+
+fn marked_udp(address: &str) -> io::Result<()> {
+    let socket: UdpSocket = marked_client(socket2::Type::DGRAM, address)?.into();
+    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    socket.send(b"ping")?;
+    let mut answer = [0; 4];
+    socket.recv(&mut answer)?;
+    Ok(())
+}
+
+/// A firewall that sends shoes' own dial into the TUN after the route lookup
+/// has said otherwise, with and without translating its source there.
+fn marked_dials(shoes: &Shoes, seen: &Seen) {
+    ip(&format!("route add default dev {TUN} table 101"));
+    ip(&format!("rule add fwmark {CLIENT} lookup 101 pref 100"));
+    ip("rule add fwmark 9 lookup 101 pref 101");
+    // Such a client passes through the TUN to the static route.
+    marked_tcp("198.51.100.20").unwrap();
+    marked_udp("198.51.100.20").unwrap();
+    reached(seen, "198.51.100.20", "10.202.0.1");
+    root(
+        "iptables",
+        "-t mangle -A OUTPUT -d 198.51.100.20 -m mark --mark 0 -j MARK --set-mark 9",
+    );
+    // Without a mark the lookup finds the static route, so the dial is unbound.
+    for translated in [false, true] {
+        if translated {
+            root(
+                "iptables",
+                &format!("-t nat -A POSTROUTING -o {TUN} -j MASQUERADE"),
+            );
+        }
+        let idle = shoes.descriptors();
+        assert!(marked_tcp("198.51.100.20").is_err(), "{}", shoes.log());
+        assert!(marked_udp("198.51.100.20").is_err(), "{}", shoes.log());
+        assert!(seen.lock().unwrap().is_empty(), "{}", shoes.log());
+        assert!(shoes.descriptors() < idle + 8, "{}", shoes.log());
+        // Ordinary clients of a translating router share the TUN's address.
+        tcp("198.51.100.10").unwrap();
+        udp("198.51.100.10").unwrap();
+        reached(seen, "198.51.100.10", "10.201.0.1");
+    }
+    shoes.wait_for("shoes' own dial came back into its TUN");
+    root("iptables", "-t mangle -F OUTPUT");
+    root("iptables", "-t nat -F POSTROUTING");
+    ip("rule del pref 100");
+    ip("rule del pref 101");
+}
+
 /// Around the TUN: shoes dials for a SOCKS client.
 fn socks(address: &str) -> io::Result<()> {
     let address: std::net::Ipv4Addr = address.parse().unwrap();
@@ -330,6 +398,8 @@ fn inside(server: &str) {
     socks("198.51.100.20").unwrap();
     reached(&seen, "198.51.100.20", "10.202.0.1");
 
+    marked_dials(&shoes, &seen);
+
     // Without a default route there is nothing to leave by.
     ip("route del default");
     ip("-6 route del default");
@@ -351,7 +421,7 @@ fn inside(server: &str) {
     reached(&seen, "198.51.100.20", "10.202.0.1");
     // One line for all the refusals of a short time.
     assert_eq!(
-        shoes.log().matches("Refused a direct").count(),
+        shoes.log().matches("no default route avoids it").count(),
         1,
         "{}",
         shoes.log()

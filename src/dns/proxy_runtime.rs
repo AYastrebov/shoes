@@ -224,7 +224,11 @@ impl RuntimeProvider for ProxyRuntimeProvider {
                 bind_interface,
                 Some(local_addr),
             )?;
-            crate::loop_guard::udp(socket2::SockRef::from(&socket), server_addr, bound)?;
+            if let Some(own) =
+                crate::loop_guard::udp(socket2::SockRef::from(&socket), server_addr, bound)?
+            {
+                own.keep_for(OWN_FLOW);
+            }
             tokio::net::UdpSocket::from_std(socket.into())
         })
     }
@@ -266,7 +270,11 @@ impl QuicSocketBinder for ProxyQuicBinder {
             bind_interface,
             Some(local_addr),
         )?;
-        crate::loop_guard::udp(socket2::SockRef::from(&socket), server_addr, bound)?;
+        if let Some(own) =
+            crate::loop_guard::udp(socket2::SockRef::from(&socket), server_addr, bound)?
+        {
+            own.keep_for(OWN_FLOW);
+        }
         crate::socket_util::set_udp_socket_buffers(
             socket2::SockRef::from(&socket),
             self.socket_buffer,
@@ -274,6 +282,9 @@ impl QuicSocketBinder for ProxyQuicBinder {
         crate::quic_endpoint::socket_with_memory(socket.into(), memory)
     }
 }
+
+/// Hickory owns the socket, so its flow is remembered for longer than a query takes.
+const OWN_FLOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[cfg(test)]
 mod tests;

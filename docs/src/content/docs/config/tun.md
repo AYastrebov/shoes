@@ -188,6 +188,26 @@ A lookup that fails after the TUN has started refuses that dial, since one
 refused connection is cheaper than a loop. If the routing table cannot be read
 at all when the TUN starts, shoes warns and dials as before.
 
+#### Redirection by a firewall
+
+A netfilter rule in `OUTPUT`, such as one that sets a mark, can redirect a dial
+after that lookup. So shoes also keeps the source address and port of every
+unbound dial and refuses a new TUN flow that carries the same ones, to the same
+destination, for TCP and UDP. The source address alone is not enough for this: a
+router that masquerades its clients into the TUN gives them all the address of
+the TUN. If the source was translated on the way, shoes asks connection tracking
+(`nf_conntrack_netlink`) what it was. A client's flow never matches, because no
+client can have both the address and the port of a socket that shoes holds.
+
+```text
+Refused a direct TCP connection to 198.51.100.20:443: shoes' own dial came back into its TUN; a firewall mark or rule sends it there
+```
+
+The dial fails as a refused connection does, and is logged as such. Without
+connection tracking a redirected dial whose source was also translated is not
+recognized. Neither is one of a QUIC port hopping connection after its first
+port.
+
 Not covered: a second shoes process or other program that forwards back into
 this TUN, and a TUN descriptor that belongs to another network namespace.
 

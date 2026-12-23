@@ -1,11 +1,12 @@
-//! The two route requests the loop guard makes, over a raw netlink socket.
+//! The requests the loop guard makes over raw netlink sockets: two for routes
+//! and one for connection tracking.
 //!
 //! Only what Linux 3.x and 4.x routers understand is required: a kernel that
 //! does not know an attribute ignores it, and one that refuses a request with
 //! the optional attributes is asked again without them.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const HEADER: usize = 16;
@@ -28,6 +29,25 @@ const TABLE_MAIN: u32 = 254;
 const UNICAST: u8 = 1;
 /// `RTNH_F_DEAD | RTNH_F_LINKDOWN`
 const UNUSABLE: u8 = 1 | 16;
+
+const CTNETLINK: u16 = 1 << 8;
+/// `IPCTNL_MSG_CT_NEW` and `IPCTNL_MSG_CT_GET`
+const CT_NEW: u16 = CTNETLINK;
+const CT_GET: u16 = CTNETLINK | 1;
+/// `struct nfgenmsg { u8 family; u8 version; u16 resource; }`
+const NETFILTER_MESSAGE: usize = 4;
+const NESTED: u16 = 0x8000;
+const CTA_TUPLE_ORIG: u16 = 1;
+const CTA_TUPLE_REPLY: u16 = 2;
+const CTA_TUPLE_IP: u16 = 1;
+const CTA_TUPLE_PROTO: u16 = 2;
+const CTA_IP_V4_SRC: u16 = 1;
+const CTA_IP_V4_DST: u16 = 2;
+const CTA_IP_V6_SRC: u16 = 3;
+const CTA_IP_V6_DST: u16 = 4;
+const CTA_PROTO_NUM: u16 = 1;
+const CTA_PROTO_SRC_PORT: u16 = 2;
+const CTA_PROTO_DST_PORT: u16 = 3;
 
 /// What a route lookup is told about one dial.
 #[derive(Clone, Copy, Debug)]
@@ -55,11 +75,19 @@ pub(super) struct Netlink {
 
 impl Netlink {
     pub(super) fn open() -> io::Result<Self> {
+        Self::open_protocol(libc::NETLINK_ROUTE)
+    }
+
+    pub(super) fn open_conntrack() -> io::Result<Self> {
+        Self::open_protocol(libc::NETLINK_NETFILTER)
+    }
+
+    fn open_protocol(protocol: libc::c_int) -> io::Result<Self> {
         let fd = unsafe {
             libc::socket(
                 libc::AF_NETLINK,
                 libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::NETLINK_ROUTE,
+                protocol,
             )
         };
         if fd < 0 {
@@ -106,6 +134,33 @@ impl Netlink {
                     _ if kind == libc::RTM_NEWROUTE => Ok(Ok(parse_answer(body))),
                     _ => Err(io::Error::other("unexpected route answer")),
                 };
+            }
+        }
+    }
+
+    /// The address the tracked connection that `source` to `destination`
+    /// belongs to came from, before any source translation. `None` when the
+    /// kernel tracks no such connection.
+    pub(super) fn original_source(
+        &mut self,
+        protocol: u8,
+        source: SocketAddr,
+        destination: SocketAddr,
+    ) -> io::Result<Option<SocketAddr>> {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.send(&conntrack_request(
+            protocol,
+            source,
+            destination,
+            self.sequence,
+        ))?;
+        let mut buffer = [0u8; 4096];
+        loop {
+            let length = self.receive(&mut buffer)?;
+            if let Some((kind, _, body)) =
+                messages(&buffer[..length]).find(|(_, sequence, _)| *sequence == self.sequence)
+            {
+                return Ok((kind == CT_NEW).then(|| parse_original(body)).flatten());
             }
         }
     }
@@ -265,6 +320,54 @@ fn route_request(query: &Query, detailed: bool, sequence: u32) -> Vec<u8> {
     }
     finish(&mut request);
     request
+}
+
+/// Asks for the connection whose replies go from `destination` to `source`.
+fn conntrack_request(
+    protocol: u8,
+    source: SocketAddr,
+    destination: SocketAddr,
+    sequence: u32,
+) -> Vec<u8> {
+    let mut request = header(CT_GET, libc::NLM_F_REQUEST as u16, sequence);
+    request.extend_from_slice(&[family(destination.is_ipv6()), 0, 0, 0]);
+    let (from, to) = if destination.is_ipv6() {
+        (CTA_IP_V6_SRC, CTA_IP_V6_DST)
+    } else {
+        (CTA_IP_V4_SRC, CTA_IP_V4_DST)
+    };
+    let mut ip = Vec::new();
+    attribute(&mut ip, from, &address_bytes(destination.ip()));
+    attribute(&mut ip, to, &address_bytes(source.ip()));
+    let mut ports = Vec::new();
+    attribute(&mut ports, CTA_PROTO_NUM, &[protocol]);
+    attribute(
+        &mut ports,
+        CTA_PROTO_SRC_PORT,
+        &destination.port().to_be_bytes(),
+    );
+    attribute(&mut ports, CTA_PROTO_DST_PORT, &source.port().to_be_bytes());
+    let mut tuple = Vec::new();
+    attribute(&mut tuple, CTA_TUPLE_IP | NESTED, &ip);
+    attribute(&mut tuple, CTA_TUPLE_PROTO | NESTED, &ports);
+    attribute(&mut request, CTA_TUPLE_REPLY | NESTED, &tuple);
+    finish(&mut request);
+    request
+}
+
+fn nested(data: &[u8], wanted: u16) -> Option<&[u8]> {
+    attributes(data).find_map(|(kind, value)| (kind == wanted).then_some(value))
+}
+
+fn parse_original(body: &[u8]) -> Option<SocketAddr> {
+    let tuple = nested(body.get(NETFILTER_MESSAGE..)?, CTA_TUPLE_ORIG)?;
+    let ip = nested(tuple, CTA_TUPLE_IP)?;
+    let address = nested(ip, CTA_IP_V4_SRC).or_else(|| nested(ip, CTA_IP_V6_SRC))?;
+    let port = nested(nested(tuple, CTA_TUPLE_PROTO)?, CTA_PROTO_SRC_PORT)?;
+    Some(SocketAddr::new(
+        address_from(address)?,
+        u16::from_be_bytes(*port.first_chunk()?),
+    ))
 }
 
 /// Splits a datagram into `(type, sequence, body)`.
@@ -434,6 +537,24 @@ mod tests {
         found.sort_by_key(|route| (route.table_rank, route.metric));
         let order: Vec<u32> = found.iter().map(|route| route.interface).collect();
         assert_eq!(order, [8, 3, 9]);
+    }
+
+    #[test]
+    fn a_conntrack_question_is_answered_with_the_untranslated_source() {
+        let source: SocketAddr = "172.18.0.1:4000".parse().unwrap();
+        let destination: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let request = conntrack_request(17, source, destination, 1);
+        let (kind, _, body) = messages(&request).next().unwrap();
+        assert_eq!(kind, CT_GET);
+        let reply = nested(&body[NETFILTER_MESSAGE..], CTA_TUPLE_REPLY).unwrap();
+        let ip = nested(reply, CTA_TUPLE_IP).unwrap();
+        assert_eq!(nested(ip, CTA_IP_V4_SRC), Some(&[203, 0, 113, 10][..]));
+        assert_eq!(nested(ip, CTA_IP_V4_DST), Some(&[172, 18, 0, 1][..]));
+        // An answer carries the same shape as its original direction.
+        let mut answer = body[..NETFILTER_MESSAGE].to_vec();
+        attribute(&mut answer, CTA_TUPLE_ORIG | NESTED, reply);
+        assert_eq!(parse_original(&answer), Some(destination));
+        assert_eq!(parse_original(&answer[..NETFILTER_MESSAGE]), None);
     }
 
     #[test]

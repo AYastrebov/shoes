@@ -608,7 +608,8 @@ fn run_direct_stack_thread(
         for (pkt, flow) in stack_packets {
             let known = flow.and_then(|(src, dst, _)| active_connections.get(&(src, dst)).copied());
             let incoming = match (flow, known) {
-                (Some((src, dst, true)), None) => {
+                // Without a listening socket the stack answers the SYN with a reset.
+                (Some((src, dst, true)), None) if !crate::loop_guard::returned_tcp(src, dst) => {
                     if limits
                         .tcp_connection_limit()
                         .is_some_and(|limit| sockets.len() >= limit)

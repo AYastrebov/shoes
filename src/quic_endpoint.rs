@@ -90,6 +90,7 @@ pub(crate) struct QuicEndpoint {
     inner: quinn::Endpoint,
     // Transport windows belong to this endpoint, not the latest config generation.
     memory_bytes: usize,
+    own: parking_lot::Mutex<Vec<(SocketAddr, crate::loop_guard::OwnFlow)>>,
     _driver_retirement: Option<DropGuard>,
 }
 
@@ -155,12 +156,27 @@ impl QuicEndpoint {
         .map(|inner| Self {
             inner,
             memory_bytes,
+            own: Default::default(),
             _driver_retirement: retirement,
         })
     }
 
     pub fn set_default_client_config(&mut self, config: quinn::ClientConfig) {
         self.inner.set_default_client_config(config);
+    }
+
+    /// Keeps the flow to `destination` known to the loop guard while the endpoint lives.
+    pub(crate) fn remember(&self, destination: SocketAddr, mark: u32) {
+        let mut own = self.own.lock();
+        if own.iter().any(|(known, _)| *known == destination) {
+            return;
+        }
+        let Ok(local) = self.inner.local_addr() else {
+            return;
+        };
+        if let Some(flow) = crate::loop_guard::udp_flow(destination, local.port(), mark) {
+            own.push((destination, flow));
+        }
     }
 
     pub fn connect(&self, address: SocketAddr, name: &str) -> io::Result<quinn::Connecting> {

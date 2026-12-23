@@ -393,6 +393,9 @@ async fn session_task(
                 }
 
                 if !destinations.contains_key(&dest) {
+                    if crate::loop_guard::returned_udp(peer_addr, dest_addr) {
+                        continue;
+                    }
                     if destinations_per_session
                         .is_some_and(|limit| destinations.len() + probing.len() >= limit)
                     {

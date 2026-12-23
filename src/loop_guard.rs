@@ -7,6 +7,11 @@
 //! this process is the socket bound to the interface of the default route, or
 //! the dial refused when there is none. Everything else is routed as before.
 //!
+//! A firewall can still redirect a dial after that lookup, with a mark for
+//! example. So the source address and port of every unbound dial are kept, and a
+//! new TUN flow that carries them is refused. If the source was translated on
+//! the way, connection tracking still tells what it was.
+//!
 //! Only Linux has the lookup. Elsewhere nothing is registered or checked.
 
 /// How every message of a refused dial starts.
@@ -54,12 +59,31 @@ mod other {
         socket.connect(destination).await
     }
 
+    #[derive(Debug)]
+    pub(crate) struct OwnFlow;
+
+    impl OwnFlow {
+        pub(crate) fn keep_for(self, _time: std::time::Duration) {}
+    }
+
     pub(crate) fn udp(
         _socket: socket2::SockRef<'_>,
         _destination: SocketAddr,
         _bound: bool,
-    ) -> io::Result<()> {
-        Ok(())
+    ) -> io::Result<Option<OwnFlow>> {
+        Ok(None)
+    }
+
+    pub(crate) fn udp_flow(_destination: SocketAddr, _port: u16, _mark: u32) -> Option<OwnFlow> {
+        None
+    }
+
+    pub(crate) fn returned_tcp(_source: SocketAddr, _destination: SocketAddr) -> bool {
+        false
+    }
+
+    pub(crate) fn returned_udp(_source: SocketAddr, _destination: SocketAddr) -> bool {
+        false
     }
 
     pub(crate) fn udp_interface(
@@ -89,8 +113,9 @@ mod linux {
     use std::fmt;
     use std::io;
     use std::net::{IpAddr, SocketAddr};
-    use std::os::fd::RawFd;
+    use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Poll;
     use std::time::{Duration, Instant};
 
     use parking_lot::Mutex;
@@ -104,7 +129,7 @@ mod linux {
     /// At most one line of each kind in this time.
     const QUIET: Duration = Duration::from_secs(10);
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
     enum Protocol {
         Tcp,
         Udp,
@@ -138,6 +163,16 @@ mod linux {
 
     static BOUND: Limited = Limited::new();
     static REFUSED: Limited = Limited::new();
+    static RETURNED: Limited = Limited::new();
+
+    /// The number of own flows kept, so that a TUN without any pays a load.
+    static OWN: AtomicUsize = AtomicUsize::new(0);
+    static FLOWS: Mutex<Option<Flows>> = Mutex::new(None);
+    static CONNTRACK: Mutex<Option<Netlink>> = Mutex::new(None);
+
+    /// Protocol and destination to the local addresses dialing it, each with the
+    /// time it lasts until when nothing holds it.
+    type Flows = HashMap<(Protocol, SocketAddr), Vec<(SocketAddr, Option<Instant>)>>;
 
     struct State {
         /// One entry for each running TUN server.
@@ -216,6 +251,14 @@ mod linux {
                 ),
             }
         }
+        {
+            let mut conntrack = CONNTRACK.lock();
+            if conntrack.is_none() {
+                *conntrack = Netlink::open_conntrack()
+                    .inspect_err(|error| log::debug!("No connection tracking: {error}"))
+                    .ok();
+            }
+        }
         state.tuns.push(index);
         state.defaults = [None, None];
         ACTIVE.fetch_add(1, Ordering::Release);
@@ -271,8 +314,10 @@ mod linux {
 
     #[derive(Debug, PartialEq, Eq)]
     enum Choice {
-        /// The kernel's own route serves; it is left to choose it.
-        AsRouted,
+        /// The kernel's own route serves; it is left to choose it, with this source.
+        AsRouted {
+            source: Option<IpAddr>,
+        },
         /// The route leads into `tun`; bind to `interface` instead.
         Instead {
             tun: u32,
@@ -286,11 +331,13 @@ mod linux {
     fn choose(query: Query, tuns: &[u32], routes: &mut impl Routes) -> io::Result<Choice> {
         // No answer means no route: the dial fails by itself and cannot come back.
         let Some(found) = routes.route(&query)? else {
-            return Ok(Choice::AsRouted);
+            return Ok(Choice::AsRouted { source: None });
         };
         let tun = found.interface;
         if !tuns.contains(&tun) {
-            return Ok(Choice::AsRouted);
+            return Ok(Choice::AsRouted {
+                source: found.source,
+            });
         }
         if query.interface.is_none() {
             for interface in routes.default_routes(query.destination.is_ipv6())? {
@@ -322,13 +369,20 @@ mod linux {
             .into_owned()
     }
 
-    /// The interface an unbound dial has to be bound to, `None` to leave it alone.
-    fn interface_for(
+    #[derive(Debug)]
+    enum Path {
+        /// Bind to this interface, which also keeps a firewall from redirecting.
+        Bind(String),
+        /// Leave the socket alone. It sends from `source`, when that is known.
+        Routed { source: Option<IpAddr> },
+    }
+
+    fn path(
         protocol: Protocol,
         destination: SocketAddr,
         source_port: u16,
         mark: u32,
-    ) -> io::Result<Option<String>> {
+    ) -> io::Result<Path> {
         let ip = destination.ip().to_canonical();
         let scope = match destination {
             SocketAddr::V6(address) if address.ip().is_unicast_link_local() => {
@@ -353,13 +407,13 @@ mod linux {
                 defaults,
             } = &mut *state;
             let Some(netlink) = netlink else {
-                return Ok(None);
+                return Ok(Path::Routed { source: None });
             };
             choose(query, tuns, &mut Kernel { netlink, defaults })
         };
         let destination = SocketAddr::new(ip, destination.port());
         match choice {
-            Ok(Choice::AsRouted) => Ok(None),
+            Ok(Choice::AsRouted { source }) => Ok(Path::Routed { source }),
             Ok(Choice::Instead { tun, interface }) => {
                 let (tun, interface) = (name(tun), name(interface));
                 BOUND.log(
@@ -368,7 +422,7 @@ mod linux {
                         "The route to {destination} ({protocol}) leads into shoes' own TUN {tun}; dialing it through {interface}"
                     ),
                 );
-                Ok(Some(interface))
+                Ok(Path::Bind(interface))
             }
             Ok(Choice::Refused { tun }) => Err(refuse(format!(
                 "{REFUSAL}{protocol} connection to {destination}: its route leads into shoes' own TUN {} and no default route avoids it",
@@ -381,35 +435,201 @@ mod linux {
         }
     }
 
+    fn canonical(address: SocketAddr) -> SocketAddr {
+        SocketAddr::new(address.ip().to_canonical(), address.port())
+    }
+
+    fn expired(until: Option<Instant>) -> bool {
+        until.is_some_and(|until| until <= Instant::now())
+    }
+
+    /// One dial that is refused if it shows up on the TUN. Forgotten on drop.
+    #[derive(Debug)]
+    pub(crate) struct OwnFlow {
+        key: (Protocol, SocketAddr),
+        local: SocketAddr,
+    }
+
+    impl OwnFlow {
+        fn insert(
+            flows: &mut Option<Flows>,
+            protocol: Protocol,
+            local: SocketAddr,
+            destination: SocketAddr,
+        ) -> Self {
+            let flows = flows.get_or_insert_default();
+            let key = (protocol, canonical(destination));
+            let local = canonical(local);
+            let entries = flows.entry(key).or_default();
+            let kept = entries.len();
+            entries.retain(|(_, until)| !expired(*until));
+            OWN.fetch_sub(kept - entries.len(), Ordering::Relaxed);
+            entries.push((local, None));
+            OWN.fetch_add(1, Ordering::Release);
+            Self { key, local }
+        }
+
+        /// Leaves the flow known for a while, for a socket owned elsewhere.
+        pub(crate) fn keep_for(self, time: Duration) {
+            let mut flows = FLOWS.lock();
+            if let Some(entry) = flows
+                .as_mut()
+                .and_then(|flows| flows.get_mut(&self.key))
+                .and_then(|entries| {
+                    entries
+                        .iter_mut()
+                        .find(|(local, until)| *local == self.local && until.is_none())
+                })
+            {
+                entry.1 = Some(Instant::now() + time);
+                std::mem::forget(self);
+            }
+        }
+    }
+
+    impl Drop for OwnFlow {
+        fn drop(&mut self) {
+            let mut flows = FLOWS.lock();
+            let Some(flows) = flows.as_mut() else { return };
+            if let Some(entries) = flows.get_mut(&self.key) {
+                if let Some(at) = entries
+                    .iter()
+                    .position(|(local, until)| *local == self.local && until.is_none())
+                {
+                    entries.swap_remove(at);
+                    OWN.fetch_sub(1, Ordering::Relaxed);
+                }
+                if entries.is_empty() {
+                    flows.remove(&self.key);
+                }
+            }
+        }
+    }
+
+    /// Whether a flow that arrived on the TUN is one that shoes dialed itself.
+    fn returned(protocol: Protocol, source: SocketAddr, destination: SocketAddr) -> bool {
+        if OWN.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let (source, destination) = (canonical(source), canonical(destination));
+        let locals: Vec<SocketAddr> = FLOWS
+            .lock()
+            .as_ref()
+            .and_then(|flows| flows.get(&(protocol, destination)))
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, until)| !expired(*until))
+                    .map(|(local, _)| *local)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if locals.is_empty() {
+            return false;
+        }
+        // A source address alone says nothing: a router may masquerade every
+        // client to the address of the TUN. The whole tuple of a socket held
+        // here cannot belong to anyone else.
+        let own = locals.contains(&source)
+            || CONNTRACK
+                .lock()
+                .as_mut()
+                .and_then(|conntrack| {
+                    conntrack
+                        .original_source(protocol.number(), source, destination)
+                        .inspect_err(|error| log::debug!("Connection lookup failed: {error}"))
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|original| locals.contains(&canonical(original)));
+        if own {
+            RETURNED.log(
+                log::Level::Warn,
+                format_args!(
+                    "{REFUSAL}{protocol} connection to {destination}: shoes' own dial came back into its TUN; a firewall mark or rule sends it there"
+                ),
+            );
+        }
+        own
+    }
+
+    pub(crate) fn returned_tcp(source: SocketAddr, destination: SocketAddr) -> bool {
+        returned(Protocol::Tcp, source, destination)
+    }
+
+    pub(crate) fn returned_udp(source: SocketAddr, destination: SocketAddr) -> bool {
+        returned(Protocol::Udp, source, destination)
+    }
+
     /// Connects `socket`; `bound` says that the configuration bound it to an interface.
     pub(crate) async fn connect(
         socket: TcpSocket,
         destination: SocketAddr,
         bound: bool,
     ) -> io::Result<TcpStream> {
-        if !bound && active() {
-            let mark = socket2::SockRef::from(&socket).mark()?;
-            if let Some(interface) = interface_for(Protocol::Tcp, destination, 0, mark)? {
-                socket.bind_device(Some(interface.as_bytes()))?;
-            }
+        if bound || !active() {
+            return socket.connect(destination).await;
         }
-        socket.connect(destination).await
+        let mark = socket2::SockRef::from(&socket).mark()?;
+        if let Path::Bind(interface) = path(Protocol::Tcp, destination, 0, mark)? {
+            socket.bind_device(Some(interface.as_bytes()))?;
+            return socket.connect(destination).await;
+        }
+        let descriptor = socket.as_raw_fd();
+        let mut connecting = std::pin::pin!(socket.connect(destination));
+        // The first poll sends the SYN and assigns the local address. The lock
+        // is held across both, so the TUN cannot judge the SYN before that
+        // address is kept. The flow is needed only until the handshake ends.
+        let mut own = None;
+        let first = std::future::poll_fn(|context| {
+            let mut flows = FLOWS.lock();
+            let polled = connecting.as_mut().poll(context);
+            if !matches!(polled, Poll::Ready(Err(_))) {
+                // SAFETY: the pending or connected socket still owns it.
+                let descriptor = unsafe { BorrowedFd::borrow_raw(descriptor) };
+                own = socket2::SockRef::from(&descriptor)
+                    .local_addr()
+                    .ok()
+                    .and_then(|local| local.as_socket())
+                    .map(|local| OwnFlow::insert(&mut flows, Protocol::Tcp, local, destination));
+            }
+            Poll::Ready(polled)
+        })
+        .await;
+        match first {
+            Poll::Ready(result) => result,
+            Poll::Pending => connecting.await,
+        }
     }
 
-    /// Checks an unconnected or not yet connected UDP socket that sends to `destination` alone.
+    /// Checks an unconnected or not yet connected UDP socket that sends to
+    /// `destination` alone. The result is held as long as the socket.
     pub(crate) fn udp(
         socket: socket2::SockRef<'_>,
         destination: SocketAddr,
         bound: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<OwnFlow>> {
         if bound || !active() {
-            return Ok(());
+            return Ok(None);
         }
         let port = socket.local_addr()?.as_socket().map_or(0, |a| a.port());
-        if let Some(interface) = interface_for(Protocol::Udp, destination, port, socket.mark()?)? {
-            socket.bind_device(Some(interface.as_bytes()))?;
+        match path(Protocol::Udp, destination, port, socket.mark()?)? {
+            Path::Bind(interface) => {
+                socket.bind_device(Some(interface.as_bytes()))?;
+                Ok(None)
+            }
+            Path::Routed { source } => Ok(own_udp(source, port, destination)),
         }
-        Ok(())
+    }
+
+    fn own_udp(source: Option<IpAddr>, port: u16, destination: SocketAddr) -> Option<OwnFlow> {
+        let local = SocketAddr::new(source?, port);
+        Some(OwnFlow::insert(
+            &mut FLOWS.lock(),
+            Protocol::Udp,
+            local,
+            destination,
+        ))
     }
 
     /// The interface a QUIC connection needs a socket of its own on.
@@ -417,7 +637,21 @@ mod linux {
         if !active() {
             return Ok(None);
         }
-        interface_for(Protocol::Udp, destination, 0, mark)
+        Ok(match path(Protocol::Udp, destination, 0, mark)? {
+            Path::Bind(interface) => Some(interface),
+            Path::Routed { .. } => None,
+        })
+    }
+
+    /// The flow of an unbound socket on `port`, for one shared by many destinations.
+    pub(crate) fn udp_flow(destination: SocketAddr, port: u16, mark: u32) -> Option<OwnFlow> {
+        if !active() {
+            return None;
+        }
+        match path(Protocol::Udp, destination, port, mark).ok()? {
+            Path::Routed { source } => own_udp(source, port, destination),
+            Path::Bind(_) => None,
+        }
     }
 
     /// A long-lived UDP socket whose targets can change or gain a route later.
@@ -430,7 +664,14 @@ mod linux {
     #[derive(Debug, Default)]
     struct Targets {
         interface: Option<String>,
-        checked: HashMap<SocketAddr, (Instant, Option<String>)>,
+        checked: HashMap<SocketAddr, Target>,
+    }
+
+    #[derive(Debug)]
+    struct Target {
+        read: Instant,
+        interface: Option<String>,
+        own: Option<OwnFlow>,
     }
 
     impl SharedSocket {
@@ -448,23 +689,30 @@ mod linux {
             if state
                 .checked
                 .get(&target)
-                .is_some_and(|(read, _)| read.elapsed() < REUSE)
+                .is_some_and(|checked| checked.read.elapsed() < REUSE)
             {
                 return Ok(());
             }
-            let interface = if active() {
-                interface_for(Protocol::Udp, target, 0, socket.mark()?)?
-            } else {
-                None
+            let mut checked = Target {
+                read: Instant::now(),
+                interface: None,
+                own: None,
             };
+            if active() {
+                let port = socket.local_addr()?.as_socket().map_or(0, |a| a.port());
+                match path(Protocol::Udp, target, port, socket.mark()?)? {
+                    Path::Bind(interface) => checked.interface = Some(interface),
+                    Path::Routed { source } => checked.own = own_udp(source, port, target),
+                }
+            }
             state
                 .checked
-                .retain(|_, (read, _)| read.elapsed() < REUSE * 60);
-            state.checked.insert(target, (Instant::now(), interface));
+                .retain(|_, checked| checked.read.elapsed() < REUSE * 60);
+            state.checked.insert(target, checked);
             let wanted = state
                 .checked
                 .values()
-                .find_map(|(_, interface)| interface.clone());
+                .find_map(|checked| checked.interface.clone());
             if wanted != state.interface {
                 socket.bind_device(wanted.as_ref().map(String::as_bytes))?;
                 self.bound.store(wanted.is_some(), Ordering::Relaxed);
@@ -531,7 +779,10 @@ mod linux {
         #[test]
         fn only_a_route_into_an_own_tun_is_changed() {
             for routed in [None, Some(WAN), Some(OTHER)] {
-                assert_eq!(chosen(routed, &[WAN], &[WAN]), (Choice::AsRouted, 0));
+                assert_eq!(
+                    chosen(routed, &[WAN], &[WAN]),
+                    (Choice::AsRouted { source: None }, 0)
+                );
             }
             assert_eq!(
                 chosen(Some(TUN), &[9, WAN], &[WAN, 9]).0,
@@ -553,6 +804,31 @@ mod linux {
                     Choice::Refused { tun: TUN }
                 );
             }
+        }
+
+        #[test]
+        fn only_the_whole_tuple_of_a_live_dial_is_taken_for_a_returned_one() {
+            let at = |address: &str| address.parse::<SocketAddr>().unwrap();
+            // An address of its own, so that no other test touches these flows.
+            let (local, destination) = (at("192.0.2.1:4000"), at("192.0.2.200:443"));
+            let insert = || OwnFlow::insert(&mut FLOWS.lock(), Protocol::Tcp, local, destination);
+            let own = insert();
+            assert!(returned_tcp(local, destination));
+            assert!(returned_tcp(at("[::ffff:192.0.2.1]:4000"), destination));
+            // A masqueraded client can share the address or the port, not both.
+            assert!(!returned_tcp(at("192.0.2.1:4001"), destination));
+            assert!(!returned_tcp(at("172.18.0.1:4000"), destination));
+            assert!(!returned_tcp(local, at("192.0.2.200:80")));
+            assert!(!returned_udp(local, destination));
+            drop(own);
+            assert!(!returned_tcp(local, destination));
+
+            insert().keep_for(Duration::from_secs(60));
+            assert!(returned_tcp(local, destination));
+            let other = at("192.0.2.201:443");
+            let flow = OwnFlow::insert(&mut FLOWS.lock(), Protocol::Udp, local, other);
+            flow.keep_for(Duration::ZERO);
+            assert!(!returned_udp(local, other));
         }
 
         #[test]

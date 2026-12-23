@@ -511,6 +511,9 @@ impl SocketConnectorImpl {
                     continue;
                 }
             };
+            if self.bind_interface.is_none() && hopping.is_none() {
+                endpoint.remember(address, crate::socket_policy::mark());
+            }
             let result = match endpoint.connect(address, domain) {
                 Ok(connecting) if *native => {
                     tokio::time::timeout(NATIVE_QUIC_ATTEMPT_TIMEOUT, connecting)
@@ -610,7 +613,7 @@ impl SocketConnector for SocketConnectorImpl {
 
         let remote_addr = resolve_location(&mut target, resolver).await?;
         let client_socket = new_udp_socket(remote_addr.is_ipv6(), self.bind_interface.clone())?;
-        crate::loop_guard::udp(
+        let own = crate::loop_guard::udp(
             socket2::SockRef::from(&client_socket),
             remote_addr,
             self.bind_interface.is_some(),
@@ -620,10 +623,9 @@ impl SocketConnector for SocketConnectorImpl {
         // A connected UDP socket filters incoming packets by source address,
         // which breaks when bind_interface causes packets to arrive from
         // a different source than the target address.
-        Ok(Box::new(UnconnectedUdpSocket::new(
-            client_socket,
-            remote_addr,
-        )))
+        let mut stream = UnconnectedUdpSocket::new(client_socket, remote_addr);
+        stream._own = own;
+        Ok(Box::new(stream))
     }
 
     fn bind_interface(&self) -> Option<&str> {
@@ -636,6 +638,8 @@ impl SocketConnector for SocketConnectorImpl {
 struct UnconnectedUdpSocket {
     socket: UdpSocket,
     destination: SocketAddr,
+    /// Kept while the socket lives.
+    _own: Option<crate::loop_guard::OwnFlow>,
 }
 
 impl UnconnectedUdpSocket {
@@ -643,6 +647,7 @@ impl UnconnectedUdpSocket {
         Self {
             socket,
             destination,
+            _own: None,
         }
     }
 }
