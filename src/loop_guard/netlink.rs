@@ -437,7 +437,9 @@ fn parse_default(body: &[u8], found: &mut Vec<Found>) {
     let Some(message) = body.first_chunk::<ROUTE_MESSAGE>() else {
         return;
     };
-    let (prefix_length, kind, flags) = (message[1], message[7], message[8]);
+    let (prefix_length, kind) = (message[1], message[7]);
+    // `rtm_flags` is a `u32` of the host's byte order.
+    let flags = u32::from_ne_bytes([message[8], message[9], message[10], message[11]]);
     if prefix_length != 0 || kind != UNICAST {
         return;
     }
@@ -449,7 +451,7 @@ fn parse_default(body: &[u8], found: &mut Vec<Found>) {
         match kind {
             RTA_TABLE => table = number(value).unwrap_or(table),
             RTA_PRIORITY => metric = number(value).unwrap_or(0),
-            RTA_OIF if flags & UNUSABLE == 0 => interfaces
+            RTA_OIF if flags & u32::from(UNUSABLE) == 0 => interfaces
                 .extend(number(value).map(|interface| DefaultRoute { interface, gateway })),
             RTA_MULTIPATH => {
                 let mut next = value;
@@ -607,7 +609,7 @@ mod tests {
         body[1] = prefix_length;
         body[4] = table;
         body[7] = kind;
-        body[8] = flags;
+        body[8..12].copy_from_slice(&u32::from(flags).to_ne_bytes());
         for (kind, value) in extra {
             attribute(&mut body, *kind, &value.to_ne_bytes());
         }
