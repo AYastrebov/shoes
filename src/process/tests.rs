@@ -326,11 +326,9 @@ async fn reconnect_respects_dns_deadlines_and_remains_shutdown_cancellable() {
         shoes_test_support::isolated::run_isolated(NAME, CHILD, "1");
         return;
     }
+    use crate::atomic::AtomicU64;
     use hickory_resolver::proto::rr::RecordType;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
+    use std::sync::{Arc, atomic::Ordering};
     use tokio::io::AsyncReadExt;
     use tokio_util::task::AbortOnDropHandle;
 

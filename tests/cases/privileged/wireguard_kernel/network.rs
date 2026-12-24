@@ -426,10 +426,11 @@ async fn exchange_probe_nonce(stream: &mut TcpStream, nonce: [u8; 16]) -> io::Re
 }
 
 async fn run_shaped_bulk_starvation_case(shoes_server: bool) -> io::Result<()> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
+    #[cfg(not(target_has_atomic = "64"))]
+    use portable_atomic::AtomicU64;
+    #[cfg(target_has_atomic = "64")]
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, atomic::Ordering};
     use tokio::{net::TcpListener, sync::watch, task::JoinSet};
 
     let peer_ns = PeerNamespace::new()?;
