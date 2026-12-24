@@ -230,9 +230,10 @@ fn inside(server: &str) {
     assert!(!status.success());
     assert!(left.is_empty());
     assert!(shoes.started.elapsed() >= Duration::from_secs(15));
+    // The number and the text differ by architecture and C library.
+    let unreachable = std::io::Error::from_raw_os_error(libc::EHOSTUNREACH);
     let line = format!(
-        "rule bootstrap lab: the route to {LIST}:8000 is refused: No route to host (os error 113); \
-         no direct fallback"
+        "rule bootstrap lab: the route to {LIST}:8000 is refused: {unreachable}; no direct fallback"
     );
     assert!(shoes.log().contains(&line), "{}", shoes.log());
     assert!(!exists());
