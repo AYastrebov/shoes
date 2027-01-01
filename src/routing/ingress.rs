@@ -103,6 +103,10 @@ impl PacketProbe {
             && matches!(&self.target, IngressTarget::Forward(target) if selector.should_sniff(target))
     }
 
+    pub(crate) fn is_local_dns(&self) -> bool {
+        matches!(&self.target, IngressTarget::LocalDns { .. })
+    }
+
     pub(crate) fn feed(&mut self, packet: &[u8]) {
         if let Some(probe) = &mut self.probe {
             probe.feed(packet);

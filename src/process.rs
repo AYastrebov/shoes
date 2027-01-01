@@ -446,6 +446,8 @@ struct RunningServers {
     listeners: Vec<JoinHandle<()>>,
     #[cfg(unix)]
     tun: Vec<JoinHandle<io::Result<()>>>,
+    #[cfg(unix)]
+    stacks: crate::tun::live::Stacks,
     reporter: Option<resources::ResourceReporter>,
     dns_snapshots: Option<dns::DnsSnapshotTask>,
     quic_retirements: crate::listener_tasks::QuicRetirements,
@@ -524,15 +526,26 @@ impl RunningServers {
     }
     async fn tun_failure(&mut self) -> io::Error {
         #[cfg(unix)]
-        if !self.tun.is_empty() {
-            let (result, index, _) = futures::future::select_all(self.tun.iter_mut()).await;
-            drop(self.tun.swap_remove(index));
-            return match result {
+        {
+            let managed = async {
+                if self.tun.is_empty() {
+                    return std::future::pending().await;
+                }
+                let (result, index, _) = futures::future::select_all(self.tun.iter_mut()).await;
+                drop(self.tun.swap_remove(index));
+                result
+            };
+            let result = tokio::select! {
+                result = managed => result,
+                result = self.stacks.finished() => result,
+            };
+            match result {
                 Ok(Err(error)) => error,
                 Ok(Ok(())) => io::Error::other("TUN service stopped unexpectedly"),
                 Err(error) => io::Error::other(error),
-            };
+            }
         }
+        #[cfg(not(unix))]
         std::future::pending().await
     }
 
@@ -555,15 +568,28 @@ impl RunningServers {
     async fn stop(&mut self) {
         self.stop_workers().await;
         #[cfg(unix)]
-        self.wireguard.stop().await;
+        {
+            self.stacks.stop().await;
+            self.wireguard.stop().await;
+        }
     }
 
     async fn stop_for_reload(&mut self, previous: &PreparedServers, next: &PreparedServers) {
         self.stop_workers().await;
         #[cfg(unix)]
-        self.wireguard
-            .retain_for_reload(&previous.wireguard, &next.wireguard)
-            .await;
+        {
+            self.stacks
+                .retain_for_reload(next.validated.configs.iter().filter_map(
+                    |config| match config {
+                        ResolvedConfig::TunServer(tun) => Some(tun),
+                        ResolvedConfig::Server(_) => None,
+                    },
+                ))
+                .await;
+            self.wireguard
+                .retain_for_reload(&previous.wireguard, &next.wireguard)
+                .await;
+        }
         #[cfg(not(unix))]
         let _ = (previous, next);
     }
@@ -633,6 +659,11 @@ impl RunningServers {
                         .await?;
                     continue;
                 }
+                if self.stacks.reroute(config, &resolver)? {
+                    continue;
+                }
+                let (routes, live) =
+                    tokio::sync::watch::channel(crate::tun::live::Routes::new(config, resolver)?);
                 #[cfg(target_os = "linux")]
                 if let Some(name) = config
                     .device_name
@@ -654,12 +685,12 @@ impl RunningServers {
                     // The registry keeps the device open; each stack reads a duplicate.
                     let task = crate::tun::start_tun_server_retained(
                         config.clone(),
-                        resolver,
+                        live,
                         open.device,
                         None,
                     )
                     .await?;
-                    self.tun.push(task);
+                    self.stacks.push(config, routes, task);
                     continue;
                 }
                 #[cfg(target_os = "linux")]
@@ -671,12 +702,12 @@ impl RunningServers {
                 {
                     let task = crate::tun::start_tun_server_retained(
                         config.clone(),
-                        resolver,
+                        live,
                         device.clone(),
                         None,
                     )
                     .await?;
-                    self.tun.push(task);
+                    self.stacks.push(config, routes, task);
                     continue;
                 }
                 if let Some(fd) = config.device_fd {
@@ -694,9 +725,9 @@ impl RunningServers {
                 }
                 // The registry retains the descriptor through rollback; each stack borrows a duplicate.
                 let task =
-                    crate::tun::start_tun_server_with_fd_ownership(config.clone(), resolver, false)
+                    crate::tun::start_tun_server_with_fd_ownership(config.clone(), live, false)
                         .await?;
-                self.tun.push(task);
+                self.stacks.push(config, routes, task);
                 continue;
             }
             let startup = crate::tcp::tcp_server::start_servers_with_listeners(
@@ -720,7 +751,10 @@ impl RunningServers {
             };
             self.stop_workers().await;
             #[cfg(unix)]
-            self.wireguard.stop_unretained().await;
+            {
+                self.stacks.stop_unretained().await;
+                self.wireguard.stop_unretained().await;
+            }
             if error.kind() != io::ErrorKind::AddrInUse {
                 return Err(error);
             }
@@ -1344,12 +1378,15 @@ async fn run_inner(
             continue;
         }
         let retirement = async {
+            if matches!(cause, ReloadCause::Recovery) {
+                running.stop().await;
+            } else {
+                running.stop_for_reload(&prepared, &candidate).await;
+            }
             // SIGHUP is also the operator's way to force a fresh handshake after peer loss.
-            match cause {
-                ReloadCause::Signal | ReloadCause::Recovery => running.stop().await,
-                ReloadCause::Files | ReloadCause::Rules => {
-                    running.stop_for_reload(&prepared, &candidate).await;
-                }
+            #[cfg(unix)]
+            if matches!(cause, ReloadCause::Signal) {
+                running.wireguard.stop().await;
             }
             prepared.tcp.retain_shared(&candidate.tcp);
             prepared

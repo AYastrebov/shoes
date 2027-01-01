@@ -673,8 +673,11 @@ async fn split_quic_hello_is_held_until_its_server_name_is_known() {
         "10.0.0.2:1234".parse().unwrap(),
         rx,
         response_tx,
-        selector,
-        resolver,
+        Routes {
+            proxy_selector: selector,
+            resolver,
+        }
+        .fixed(),
         slots.clone(),
         Some(2),
         Duration::from_secs(120),
@@ -776,8 +779,11 @@ async fn datagrams_other_than_a_split_hello_are_routed_at_once() {
             "10.0.0.2:1234".parse().unwrap(),
             rx,
             response_tx,
-            selector,
-            resolver.clone(),
+            Routes {
+                proxy_selector: selector,
+                resolver: resolver.clone(),
+            }
+            .fixed(),
             Arc::new(Budget::new(None)),
             None,
             Duration::from_secs(120),
