@@ -29,6 +29,10 @@ mod fake_dns;
 #[path = "cases/process_contract/static_hosts.rs"]
 mod static_hosts;
 
+#[cfg(target_os = "linux")]
+#[path = "cases/process_contract/tun_reload.rs"]
+mod tun_reload;
+
 #[cfg(unix)]
 #[path = "cases/process_contract/rule_sets.rs"]
 mod rule_sets;

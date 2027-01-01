@@ -18,7 +18,7 @@ use futures::StreamExt;
 use log::debug;
 use lru::LruCache;
 use tokio::io::ReadBuf;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, interval};
 
 use crate::address::{Address, NetLocation};
@@ -28,6 +28,7 @@ use crate::config::tun::TunResourceLimits;
 use crate::resolver::Resolver;
 use crate::resources::{Budget, BudgetPermit};
 
+use super::live::Routes;
 use super::packet::PacketBuffer;
 use super::udp_handler::{UdpMessage, UdpReader, UdpWriter};
 
@@ -64,8 +65,7 @@ pub struct TunUdpManager {
     reader: UdpReader,
     writer: UdpWriter,
     sessions: LruCache<SocketAddr, Session>,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    routes: watch::Receiver<Routes>,
     /// Receives responses from destination tasks (across all sessions)
     response_rx: mpsc::Receiver<UdpMessage>,
     /// Cloned into each session, then into each destination task
@@ -128,6 +128,20 @@ impl TunUdpManager {
         resolver: Arc<dyn Resolver>,
         limits: TunResourceLimits,
     ) -> Self {
+        let routes = Routes {
+            proxy_selector,
+            resolver,
+        };
+        Self::with_routes(reader, writer, routes.fixed(), limits)
+    }
+
+    /// Like [`Self::new`], with routes a reload can replace.
+    pub(crate) fn with_routes(
+        reader: UdpReader,
+        writer: UdpWriter,
+        routes: watch::Receiver<Routes>,
+        limits: TunResourceLimits,
+    ) -> Self {
         let (response_tx, response_rx) = mpsc::channel(RESPONSE_CHANNEL_SIZE);
         let mut sessions = LruCache::unbounded();
         if let Some(limit) = limits.max_udp_sessions {
@@ -138,8 +152,7 @@ impl TunUdpManager {
             reader,
             writer,
             sessions,
-            proxy_selector,
-            resolver,
+            routes,
             response_rx,
             response_tx,
             destination_slots: Arc::new(Budget::new(limits.max_udp_destinations)),
@@ -275,8 +288,7 @@ impl TunUdpManager {
             peer_addr,
             rx,
             self.response_tx.clone(),
-            self.proxy_selector.clone(),
-            self.resolver.clone(),
+            self.routes.clone(),
             self.destination_slots.clone(),
             self.destinations_per_session,
             self.idle_timeout,
@@ -322,6 +334,8 @@ struct DestinationEntry {
     write_tx: mpsc::Sender<QueuedPacket>,
     /// Aborted on drop to terminate the destination task immediately
     handle: tokio::task::JoinHandle<()>,
+    /// Queries answered here, not a flow: they move to new routes at once.
+    local_dns: bool,
 }
 
 impl Drop for DestinationEntry {
@@ -340,8 +354,7 @@ async fn session_task(
     peer_addr: SocketAddr,
     mut rx: mpsc::Receiver<(SocketAddr, QueuedPacket)>,
     response_tx: mpsc::Sender<UdpMessage>,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    mut routes: watch::Receiver<Routes>,
     destination_slots: Arc<Budget>,
     destinations_per_session: Option<usize>,
     idle_timeout: Duration,
@@ -364,13 +377,20 @@ async fn session_task(
 
                 let dest = socket_addr_to_net_location(dest_addr);
 
+                // A client can send every query from one port, so its DNS
+                // flow might never go idle and would keep the old answers.
+                if routes.has_changed().unwrap_or(false) {
+                    routes.mark_unchanged();
+                    destinations.retain(|_, entry| !entry.local_dns);
+                }
+
                 if let Some(pending) = probing.get_mut(&dest) {
                     pending.probe.feed(&packet.payload);
                     pending.packets.push(packet);
-                    if !pending.probe.needs_more(&proxy_selector) {
+                    if !pending.probe.needs_more(&pending.routes.proxy_selector) {
                         let pending = probing.remove(&dest).unwrap();
                         let opened = open_destination(
-                            peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                            peer_addr, &dest, pending, &response_tx,
                             idle_timeout,
                         )
                         .await;
@@ -404,8 +424,9 @@ async fn session_task(
                     let Some(permit) = destination_slots.acquire(1) else {
                         continue;
                     };
+                    let routes = routes.borrow().clone();
                     let probe = match crate::routing::ingress::PacketProbe::new(
-                        &proxy_selector, dest.clone(), &packet.payload,
+                        &routes.proxy_selector, dest.clone(), &packet.payload,
                     ) {
                         Ok(probe) => probe,
                         Err(e) => {
@@ -416,9 +437,10 @@ async fn session_task(
                             continue;
                         }
                     };
-                    let waits = probe.needs_more(&proxy_selector);
+                    let waits = probe.needs_more(&routes.proxy_selector);
                     let pending = Probing {
                         probe,
+                        routes,
                         packets: vec![packet],
                         deadline: Instant::now() + crate::sniff::SNIFF_TIMEOUT,
                         permit,
@@ -428,7 +450,7 @@ async fn session_task(
                         continue;
                     }
                     let opened = open_destination(
-                        peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                        peer_addr, &dest, pending, &response_tx,
                         idle_timeout,
                     )
                     .await;
@@ -472,7 +494,7 @@ async fn session_task(
                 for dest in expired {
                     let pending = probing.remove(&dest).unwrap();
                     let opened = open_destination(
-                        peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                        peer_addr, &dest, pending, &response_tx,
                         idle_timeout,
                     )
                     .await;
@@ -507,6 +529,7 @@ async fn session_task(
 /// A new flow and the datagrams held while its route is decided.
 struct Probing {
     probe: crate::routing::ingress::PacketProbe,
+    routes: Routes,
     packets: Vec<QueuedPacket>,
     deadline: Instant,
     permit: BudgetPermit,
@@ -517,20 +540,20 @@ async fn open_destination(
     peer_addr: SocketAddr,
     dest: &NetLocation,
     pending: Probing,
-    proxy_selector: &Arc<ClientProxySelector>,
-    resolver: &Arc<dyn Resolver>,
     response_tx: &mpsc::Sender<UdpMessage>,
     idle_timeout: Duration,
 ) -> Option<DestinationEntry> {
     let Probing {
         probe,
+        routes,
         packets,
         permit,
         ..
     } = pending;
+    let local_dns = probe.is_local_dns();
     let setup = tokio::time::timeout(
         WRITE_TIMEOUT,
-        probe.connect(proxy_selector, resolver, Some(peer_addr)),
+        probe.connect(&routes.proxy_selector, &routes.resolver, Some(peer_addr)),
     )
     .await
     .unwrap_or_else(|_| {
@@ -570,7 +593,11 @@ async fn open_destination(
     for packet in packets {
         let _ = write_tx.try_send(packet);
     }
-    Some(DestinationEntry { write_tx, handle })
+    Some(DestinationEntry {
+        write_tx,
+        handle,
+        local_dns,
+    })
 }
 
 /// Per-destination task. Owns the proxy stream exclusively, handling both

@@ -28,6 +28,7 @@
 //!   Use `TunServerConfig::packet_information(true)` if using the socket FD
 //!   directly, or `false` if using the readPackets/writePackets API.
 
+pub(crate) mod live;
 mod offload;
 mod retained;
 use crate::ip_stack::{packet, tcp_conn, wake};
@@ -72,7 +73,7 @@ use std::os::fd::{BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
 
 use log::{debug, info, warn};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::address::{Address, NetLocation};
@@ -81,6 +82,7 @@ use crate::config::ResolvedTunConfig;
 use crate::resolver::Resolver;
 use crate::tcp::tcp_client_handler_factory::create_tcp_client_proxy_selector;
 
+use live::Routes;
 use packet::PacketBuffer;
 use tcp_stack_direct::{PACKET_QUEUE_CAPACITY, TcpStackDirect};
 use udp_manager::TunUdpManager;
@@ -128,8 +130,11 @@ pub async fn run_tun_server(
 ) -> std::io::Result<()> {
     run_tun_server_inner(
         config,
-        proxy_selector,
-        resolver,
+        Routes {
+            proxy_selector,
+            resolver,
+        }
+        .fixed(),
         shutdown_rx,
         &mut None,
         None,
@@ -139,8 +144,7 @@ pub async fn run_tun_server(
 
 async fn run_tun_server_inner(
     config: TunServerConfig,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    routes: watch::Receiver<Routes>,
     mut shutdown_rx: oneshot::Receiver<()>,
     ready: &mut Option<oneshot::Sender<std::io::Result<()>>>,
     retained: Option<RetainedIngress>,
@@ -195,8 +199,7 @@ async fn run_tun_server_inner(
 
     let mut tasks = JoinSet::new();
     if config.tcp_enabled {
-        let proxy_selector = proxy_selector.clone();
-        let resolver = resolver.clone();
+        let routes = routes.clone();
 
         crate::network_tasks::spawn_in(&mut tasks, async move {
             info!("Starting TCP connection handler");
@@ -209,8 +212,10 @@ async fn run_tun_server_inner(
                     },
                     _ = connections.join_next(), if !connections.is_empty() => continue,
                 };
-                let proxy_selector = proxy_selector.clone();
-                let resolver = resolver.clone();
+                let Routes {
+                    proxy_selector,
+                    resolver,
+                } = routes.borrow().clone();
 
                 crate::network_tasks::spawn_in(&mut connections, async move {
                     let remote_addr = new_conn.remote_addr;
@@ -237,8 +242,6 @@ async fn run_tun_server_inner(
     }
 
     if config.udp_enabled {
-        let proxy_selector = proxy_selector.clone();
-        let resolver = resolver.clone();
         let limits = config.resource_limits.clone();
         let idle_timeout = config.udp_idle_timeout;
         let wake = tcp_stack.wake_handle();
@@ -247,8 +250,7 @@ async fn run_tun_server_inner(
             handle_udp_packets(
                 udp_from_stack_rx,
                 udp_to_stack_tx,
-                proxy_selector,
-                resolver,
+                routes,
                 limits,
                 idle_timeout,
                 wake,
@@ -368,8 +370,7 @@ pub(crate) async fn handle_tcp_connection<T: crate::async_stream::AsyncStream>(
 async fn handle_udp_packets(
     from_stack_rx: mpsc::Receiver<PacketBuffer>,
     to_stack_tx: mpsc::Sender<PacketBuffer>,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    routes: watch::Receiver<Routes>,
     limits: crate::config::tun::TunResourceLimits,
     idle_timeout: std::time::Duration,
     wake: wake::Wake,
@@ -379,8 +380,8 @@ async fn handle_udp_packets(
     let udp_handler = udp_handler::UdpHandler::new(from_stack_rx, to_stack_tx, wake);
     let (reader, writer) = udp_handler.split();
 
-    let manager = TunUdpManager::new(reader, writer, proxy_selector, resolver, limits)
-        .with_idle_timeout(idle_timeout);
+    let manager =
+        TunUdpManager::with_routes(reader, writer, routes, limits).with_idle_timeout(idle_timeout);
 
     if let Err(e) = manager.run().await {
         warn!("UDP handler error: {}", e);
@@ -394,27 +395,28 @@ pub async fn start_tun_server(
     config: ResolvedTunConfig,
     resolver: std::sync::Arc<dyn crate::resolver::Resolver>,
 ) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
-    start_tun_server_with_fd_ownership(config, resolver, true).await
+    let routes = Routes::new(&config, resolver)?.fixed();
+    start_tun_server_with_fd_ownership(config, routes, true).await
 }
 
 pub(crate) async fn start_tun_server_with_fd_ownership(
     config: ResolvedTunConfig,
-    resolver: std::sync::Arc<dyn crate::resolver::Resolver>,
+    routes: watch::Receiver<Routes>,
     close_fd_on_drop: bool,
 ) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
-    start_tun(config, resolver, close_fd_on_drop, None).await
+    start_tun(config, routes, close_fd_on_drop, None).await
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn start_tun_server_retained(
     config: ResolvedTunConfig,
-    resolver: Arc<dyn Resolver>,
+    routes: watch::Receiver<Routes>,
     retained: Arc<RetainedDevice>,
     tcp_admission: Option<Arc<Semaphore>>,
 ) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
     start_tun(
         config,
-        resolver,
+        routes,
         false,
         Some(RetainedIngress {
             device: retained,
@@ -426,7 +428,7 @@ pub(crate) async fn start_tun_server_retained(
 
 async fn start_tun(
     config: ResolvedTunConfig,
-    resolver: Arc<dyn Resolver>,
+    routes: watch::Receiver<Routes>,
     close_fd_on_drop: bool,
     retained: Option<RetainedIngress>,
 ) -> std::io::Result<JoinHandle<std::io::Result<()>>> {
@@ -440,7 +442,7 @@ async fn start_tun(
             config,
             shutdown_rx,
             close_fd_on_drop,
-            resolver,
+            routes,
             &mut ready,
             retained,
         )
@@ -467,11 +469,12 @@ pub async fn run_tun_from_config(
     close_fd_on_drop: bool,
     resolver: Arc<dyn Resolver>,
 ) -> std::io::Result<()> {
+    let routes = Routes::new(&config, resolver)?.fixed();
     run_tun_from_config_inner(
         config,
         shutdown_rx,
         close_fd_on_drop,
-        resolver,
+        routes,
         &mut None,
         None,
     )
@@ -482,31 +485,48 @@ async fn run_tun_from_config_inner(
     config: ResolvedTunConfig,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     close_fd_on_drop: bool,
-    resolver: Arc<dyn Resolver>,
+    routes: watch::Receiver<Routes>,
     ready: &mut Option<oneshot::Sender<std::io::Result<()>>>,
     retained: Option<RetainedIngress>,
 ) -> std::io::Result<()> {
-    let client_proxy_selector = proxy_selector(&config, resolver.clone())?;
     if config.auto_route && retained.is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "managed TUN requires the process network session",
         ));
     }
+    if let Some(name) = &config.device_name {
+        println!("Starting TUN server on device {}", name);
+    }
+    if let Some(fd) = config.device_fd {
+        println!("Starting TUN server from device FD {}", fd);
+    }
+
+    run_tun_server_inner(
+        server_config(&config, close_fd_on_drop),
+        routes,
+        shutdown_rx,
+        ready,
+        retained,
+    )
+    .await
+}
+
+/// Everything a stack takes from its entry. What is not here can change under a running one.
+fn server_config(config: &ResolvedTunConfig, close_fd_on_drop: bool) -> TunServerConfig {
     let mut tun_server_config = TunServerConfig::new()
         .mtu(config.mtu)
         .tcp_enabled(config.tcp_enabled)
         .udp_enabled(config.udp_enabled)
         .icmp_enabled(config.icmp_enabled)
         .close_fd_on_drop(close_fd_on_drop);
-    tun_server_config.resource_limits = config.resource_limits;
+    tun_server_config.resource_limits = config.resource_limits.clone();
     tun_server_config.udp_idle_timeout =
         std::time::Duration::from_secs(config.udp_idle_timeout_secs);
     tun_server_config.segmentation_offload = config.segmentation_offload;
 
     if let Some(ref name) = config.device_name {
         tun_server_config = tun_server_config.tun_name(name.clone());
-        println!("Starting TUN server on device {}", name);
     }
     if let Some(fd) = config.device_fd {
         tun_server_config = tun_server_config.raw_fd(fd);
@@ -514,7 +534,6 @@ async fn run_tun_from_config_inner(
         {
             tun_server_config = tun_server_config.packet_information(true);
         }
-        println!("Starting TUN server from device FD {}", fd);
     }
     if let Some(addr) = config.address {
         tun_server_config = tun_server_config.address(addr);
@@ -528,16 +547,7 @@ async fn run_tun_from_config_inner(
     if let Some(packet_information) = config.packet_information {
         tun_server_config.packet_information = packet_information;
     }
-
-    run_tun_server_inner(
-        tun_server_config,
-        client_proxy_selector,
-        resolver,
-        shutdown_rx,
-        ready,
-        retained,
-    )
-    .await
+    tun_server_config
 }
 
 pub(crate) fn proxy_selector(
@@ -650,16 +660,10 @@ mod tests {
             } else {
                 let (_shutdown, stopped) = oneshot::channel();
                 let (ready, started) = oneshot::channel();
+                let routes = Routes::new(&config, resolver).unwrap().fixed();
                 let task = tokio::spawn(async move {
-                    run_tun_from_config_inner(
-                        config,
-                        stopped,
-                        true,
-                        resolver,
-                        &mut Some(ready),
-                        None,
-                    )
-                    .await
+                    run_tun_from_config_inner(config, stopped, true, routes, &mut Some(ready), None)
+                        .await
                 });
                 started.await.unwrap().unwrap();
                 peer.take();

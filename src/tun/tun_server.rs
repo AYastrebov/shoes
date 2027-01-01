@@ -41,7 +41,7 @@ use tun::{Configuration as TunConfiguration, Device};
 ///
 /// This struct supports all platforms (Linux, Android, iOS) with platform-specific
 /// options. See module-level documentation for usage examples.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TunServerConfig {
     /// None selects offload automatically for created Linux devices.
     pub segmentation_offload: Option<bool>,

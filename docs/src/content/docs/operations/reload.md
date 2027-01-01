@@ -64,10 +64,15 @@ to `global_settings.reload_grace_secs`. That deadline still applies after rollba
 Automatic reloads can keep unchanged direct outbound [WireGuard](/protocols/wireguard/)
 devices and their flows running, including through rollback. Use SIGHUP to
 restart all WireGuard devices, for example after a peer loses session state.
-TUN, QUIC, and other WireGuard devices restart on reload. A
-[host-configured TUN](/config/tun/#host-configured-linux-device) restarts its
-stack but keeps the device open, so the host's addresses and routes remain.
-Rollback cannot restore sessions that have already closed.
+A [TUN](/config/tun/) whose entry changes only in `rules`, `sniff`, `dns` or
+`dns_hijack` also keeps running, on SIGHUP too. New connections and UDP flows use
+the new settings; open ones keep their route until they end, without the grace
+deadline. DNS queries that shoes answers itself use the new settings from the next
+UDP datagram; a DNS connection over TCP keeps the old ones until it closes.
+Any other change restarts the stack and closes its connections, and so does every
+reload of a [managed TUN](/config/tun/#managed-linux-desktop-capture).
+QUIC and other WireGuard devices restart on reload. Rollback cannot restore
+sessions that have already closed.
 
 During [managed TUN recovery](/config/tun/#managed-linux-desktop-capture), failed
 reload activation instead leaves workers paused and schedules an accepted-state

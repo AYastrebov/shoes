@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A reload no longer closes the connections passing through a TUN when only its `rules`, `sniff`, `dns` or `dns_hijack` changed, or the rule lists they use. The running stack takes the new settings for new connections and UDP flows, and open ones keep their route. This covers file changes, remote list updates, SIGHUP and rollback. Managed TUNs (`auto_route`) still restart. See [hot reloading](https://shoes-rs.github.io/operations/reload/).
 - On Linux, the first start of a configuration with a TUN opens the device before it fetches remote rule lists, and waits up to 15 seconds for the host to replace a route that refuses a download. See [starting behind routes that reject](https://shoes-rs.github.io/config/tun/#starting-behind-routes-that-reject).
 - A dial of shoes that a netfilter mark or rule redirects back into its TUN is recognized by its source address and port and refused, for TCP and UDP. See [redirection by a firewall](https://shoes-rs.github.io/config/tun/#redirection-by-a-firewall).
 - On big-endian Linux such as `mips`, shoes no longer takes a dead default route, or one without a carrier, as the way around its own TUN.

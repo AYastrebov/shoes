@@ -115,7 +115,7 @@ impl Ingress {
     ) -> io::Result<()> {
         let task = crate::tun::start_tun_server_retained(
             config.clone(),
-            resolver.clone(),
+            crate::tun::live::Routes::new(config, resolver.clone())?.fixed(),
             self.device.clone(),
             admission.clone(),
         )
