@@ -12,6 +12,10 @@ use super::connection_notes::{ConnectionNotes, MAX_FLOWS, Note};
 use super::interrupt::Interrupt;
 use crate::address::{NetLocation, ResolvedLocation};
 
+/// Distinct chains with totals of their own. Kept across reloads, so names that
+/// come and go fill the table up; further chains count in the process totals only.
+const MAX_CHAIN_TOTALS: usize = 4096;
+
 #[derive(Debug, Default)]
 pub struct FlowCounters {
     upload: AtomicU64,
@@ -120,12 +124,51 @@ pub struct ConnectionsSnapshot {
     pub connections: Vec<ConnectionSnapshot>,
 }
 
+/// Cumulative payload bytes of the open and closed flows of one `chains` value.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub struct ChainTotals {
+    pub chains: Vec<String>,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficSnapshot {
+    pub upload_total: u64,
+    pub download_total: u64,
+    pub chains: Vec<ChainTotals>,
+}
+
 #[derive(Debug, Default)]
 struct RegistryState {
     snapshot_sequence: u64,
     entries: BTreeMap<String, Arc<FlowEntry>>,
     closed_upload: u64,
     closed_download: u64,
+    /// Closed bytes by chain. A flow makes its row when it opens, so the rows
+    /// listed do not depend on which flows are still open.
+    closed_chains: BTreeMap<Arc<[String]>, (u64, u64)>,
+}
+
+impl RegistryState {
+    fn open(&mut self, entry: &Arc<FlowEntry>) {
+        let chains = entry.chains.as_slice();
+        if self.closed_chains.len() < MAX_CHAIN_TOTALS && !self.closed_chains.contains_key(chains) {
+            self.closed_chains.insert(chains.into(), (0, 0));
+        }
+        self.entries.insert(entry.id.clone(), entry.clone());
+    }
+
+    fn open_totals(&self) -> Vec<(Arc<FlowEntry>, u64, u64)> {
+        self.entries
+            .values()
+            .map(|entry| {
+                let (upload, download) = entry.counters.totals();
+                (entry.clone(), upload, download)
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -243,11 +286,7 @@ impl FlowContext {
                 .map_or_else(CancellationToken::new, |interrupt| interrupt.token.clone()),
             notes: info.notes,
         });
-        self.registry
-            .state
-            .lock()
-            .entries
-            .insert(entry.id.clone(), entry.clone());
+        self.registry.state.lock().open(&entry);
         FlowGuard {
             registry: self.registry.clone(),
             entry,
@@ -298,14 +337,7 @@ impl FlowRegistry {
             state.snapshot_sequence += 1;
             (
                 state.snapshot_sequence,
-                state
-                    .entries
-                    .values()
-                    .map(|entry| {
-                        let (upload, download) = entry.counters.totals();
-                        (entry.clone(), upload, download)
-                    })
-                    .collect::<Vec<_>>(),
+                state.open_totals(),
                 state.closed_upload,
                 state.closed_download,
             )
@@ -338,6 +370,39 @@ impl FlowRegistry {
             connections,
         }
     }
+
+    /// Totals without a description of each connection: cheap enough to poll.
+    pub fn traffic_snapshot(&self) -> TrafficSnapshot {
+        let (entries, mut upload_total, mut download_total, mut chains) = {
+            let state = self.state.lock();
+            (
+                state.open_totals(),
+                state.closed_upload,
+                state.closed_download,
+                state.closed_chains.clone(),
+            )
+        };
+        for (entry, upload, download) in entries {
+            upload_total += upload;
+            download_total += download;
+            if let Some(totals) = chains.get_mut(entry.chains.as_slice()) {
+                totals.0 += upload;
+                totals.1 += download;
+            }
+        }
+        TrafficSnapshot {
+            upload_total,
+            download_total,
+            chains: chains
+                .into_iter()
+                .map(|(chains, (upload, download))| ChainTotals {
+                    chains: chains.to_vec(),
+                    upload,
+                    download,
+                })
+                .collect(),
+        }
+    }
 }
 
 impl Drop for FlowGuard {
@@ -347,6 +412,10 @@ impl Drop for FlowGuard {
             let (upload, download) = self.entry.counters.totals();
             state.closed_upload += upload;
             state.closed_download += download;
+            if let Some(totals) = state.closed_chains.get_mut(self.entry.chains.as_slice()) {
+                totals.0 += upload;
+                totals.1 += download;
+            }
         }
     }
 }
@@ -606,5 +675,76 @@ mod tests {
             FlowInfo::default(),
         );
         assert!(!new.entry.cancel.is_cancelled());
+    }
+
+    fn flow(registry: &Arc<FlowRegistry>, generation: u64, chains: &[&str]) -> FlowGuard {
+        FlowContext {
+            registry: registry.clone(),
+            generation,
+            inbound: "test".into(),
+            scope: "root".into(),
+            protocol: "Socks5".into(),
+        }
+        .register(
+            "tcp",
+            &NetLocation::from_str("test.example:443", None)
+                .unwrap()
+                .into(),
+            chains.iter().map(|name| name.to_string()).collect(),
+            "all",
+            FlowInfo::default(),
+        )
+    }
+
+    fn rows(snapshot: TrafficSnapshot) -> Vec<(String, u64, u64)> {
+        snapshot
+            .chains
+            .into_iter()
+            .map(|row| (row.chains.join(" "), row.upload, row.download))
+            .collect()
+    }
+
+    #[test]
+    fn chain_totals_keep_closed_flows_and_continue_across_generations() {
+        let registry = Arc::new(FlowRegistry::default());
+        let closed = flow(&registry, 1, &["east", "outbound"]);
+        closed.entry.counters.upload(13);
+        closed.entry.counters.download(27);
+        drop(closed);
+        // The same exit without the group is another row.
+        let bare = flow(&registry, 1, &["east"]);
+        bare.entry.counters.upload(5);
+        let open = flow(&registry, 2, &["east", "outbound"]);
+        open.entry.counters.download(100);
+        let expected = vec![("east".into(), 5, 0), ("east outbound".into(), 13, 127)];
+        let snapshot = registry.traffic_snapshot();
+        assert_eq!((snapshot.upload_total, snapshot.download_total), (18, 127));
+        assert_eq!(rows(snapshot), expected);
+        // Closing moves bytes, it neither loses nor repeats them.
+        drop((bare, open));
+        assert_eq!(rows(registry.traffic_snapshot()), expected);
+        assert!(registry.snapshot(0).connections.is_empty());
+    }
+
+    #[test]
+    fn chains_beyond_the_limit_count_in_the_process_totals_only() {
+        let registry = Arc::new(FlowRegistry::default());
+        for index in 0..MAX_CHAIN_TOTALS {
+            drop(flow(&registry, 1, &[&format!("exit-{index}")]));
+        }
+        let late = flow(&registry, 1, &["late"]);
+        late.entry.counters.upload(7);
+        let known = flow(&registry, 1, &["exit-0"]);
+        known.entry.counters.upload(3);
+        let check = || {
+            let snapshot = registry.traffic_snapshot();
+            assert_eq!(snapshot.upload_total, 10);
+            assert_eq!(snapshot.chains.len(), MAX_CHAIN_TOTALS);
+            let listed: u64 = snapshot.chains.iter().map(|row| row.upload).sum();
+            assert_eq!(listed, 3);
+        };
+        check();
+        drop((late, known));
+        check();
     }
 }

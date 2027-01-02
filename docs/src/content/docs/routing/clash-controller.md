@@ -397,6 +397,40 @@ nothing. The stream counts toward the limit of 16 subscriptions.
 No ranges are stored for these endpoints; they are read from the loaded rules on
 each request. A response is limited to 32 MiB.
 
+## Traffic totals
+
+`GET /shoes/traffic` returns how much went through each exit since the process
+started, without the list of connections. It is an ordinary request with the same
+authentication as the others, not a stream, and is meant for polling:
+
+```json
+{
+  "uploadTotal": 1300,
+  "downloadTotal": 9000,
+  "chains": [
+    {"chains": ["east", "outbound"], "upload": 1000, "download": 8000},
+    {"chains": ["west", "outbound"], "upload": 300, "download": 1000}
+  ]
+}
+```
+
+There is one row for each distinct `chains` value that a connection had, as
+`/connections` reports it: the selected clients, last hop first, and their
+groups. To get the traffic of one client or group, add up the rows that contain
+its name; no connection is in two rows. A connection that goes through several
+clients is one row with all of them, and a group that changes its choice gives
+new connections another row.
+
+- All numbers come from one sample and include open and closed connections, also
+  those that opened and closed between two requests.
+- Totals start at zero with the process and continue across reloads. They go by
+  name: a renamed client starts a new row, and the old one stays as it was. Set
+  `name` on each client to keep its row when the configuration changes.
+- Up to 4,096 rows are kept. Traffic of further `chains` values is only in
+  `uploadTotal` and `downloadTotal`.
+
+What counts as traffic is described under [API behavior](#api-behavior).
+
 ## API behavior
 
 Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,
