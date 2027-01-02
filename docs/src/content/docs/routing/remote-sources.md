@@ -133,7 +133,7 @@ them.
 | `Bootstrapping remote rules <source>` | A required download started. |
 | `Loaded rule source <source> (<format>, <n> bytes) in <time>` | A source was decoded. |
 | `Remote rule cache unavailable for <source>: <error>; fetching fresh rules` | A cached copy could not be used. |
-| `Remote rule cache not saved for <source>: <error>; validated rules remain available in memory` | Saving failed. |
+| `Remote rule cache not saved for <source>: <error>; validated rules remain available in memory` | Saving failed. [`/shoes/health`](/routing/clash-controller/#health) tells when it works again. |
 | `Not checked: content of remote rule set <source> (no cached copy)` | Printed by `check` and `--dry-run`. |
 
 ## Formats and refresh

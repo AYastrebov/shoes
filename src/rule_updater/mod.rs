@@ -75,9 +75,11 @@ async fn download_source(
         });
     }
     let source = source.clone();
+    let unsaved = previous.map(|previous| previous.unsaved.clone());
     crate::config::blocking_compile(move || {
-        let loaded = crate::rule_set::load_memory(&source, &bytes, digest, retained_bytes)
+        let mut loaded = crate::rule_set::load_memory(&source, &bytes, digest, retained_bytes)
             .map_err(|_| invalid("download failed Shoes rule validation"))?;
+        loaded.unsaved = unsaved.unwrap_or_default();
         Ok(Downloaded {
             bytes,
             loaded: Arc::new(loaded),
@@ -117,7 +119,7 @@ fn load_cached<C>(
 async fn save_cache<C>(
     source: &RuleSource<C>,
     bytes: Vec<u8>,
-    digest: blake3::Hash,
+    loaded: &MemorySource,
     lease: Option<Arc<CacheLease>>,
 ) {
     #[cfg(test)]
@@ -125,11 +127,18 @@ async fn save_cache<C>(
         entered.notify_one();
         std::future::pending::<()>().await;
     }
-    if let Err(error) = Install::save(&source.path, bytes, digest, lease).await {
-        log::warn!(
-            "Remote rule cache not saved for {}: {error}; validated rules remain available in memory",
-            source.label()
-        );
+    match Install::save(&source.path, bytes, loaded.digest, lease).await {
+        Ok(_) => loaded.unsaved.succeeded(),
+        Err(error) => {
+            loaded.unsaved.failed(
+                loaded.unsaved.successes(),
+                crate::control::health::error_kind(&error),
+            );
+            log::warn!(
+                "Remote rule cache not saved for {}: {error}; validated rules remain available in memory",
+                source.label()
+            );
+        }
     }
 }
 
@@ -196,7 +205,7 @@ async fn refresh_source(
     }
     if crate::rule_set::cache_directory(configs)?.is_some() {
         // Identical downloads also retry persistence after a previous cache failure.
-        save_cache(source, bytes, loaded.digest, lease).await;
+        save_cache(source, bytes, &loaded, lease).await;
     }
     // Publication and its reload notification must have no cancellation point between them.
     if changed {

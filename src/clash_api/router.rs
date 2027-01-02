@@ -77,6 +77,7 @@ async fn dispatch(
     let segments = segments(request.uri().path());
     let supported_stream = segments.as_ref().is_ok_and(|parts| {
         parts == &["shoes", "rule-sets", "changes"]
+            || parts == &["shoes", "health"]
             || parts.len() == 1
                 && ["connections", "traffic", "memory", "logs"].contains(&parts[0].as_str())
     });

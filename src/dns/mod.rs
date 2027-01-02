@@ -18,6 +18,7 @@ mod context;
 mod exchange;
 pub mod fake_ip;
 mod guard;
+mod health;
 mod hickory_resolver;
 mod hosts;
 mod https_records;

@@ -224,6 +224,34 @@ shoes 自行下载规则列表，因此用静态路由把地址导入 TUN 的程
 
 这些端点不存储任何范围；每次请求时从已加载的规则中读取。响应上限为 32 MiB。
 
+## 运行状况
+
+`GET /shoes/health` 报告配置本身无法体现的故障：DNS 服务器不应答，以及已下载的规则列表未能保存。
+它是 WebSocket；不升级时为每行一个 JSON 对象的流，与 `/traffic` 相同，认证方式也相同。
+打开后立即发送当前状态，此后每次状态转换发送一条消息。没有变化时不发送任何内容：
+
+```json
+{"dns":[],"ruleCache":[]}
+{"dns":[{"name":"main","error":"timed_out"}],"ruleCache":[]}
+{"dns":[],"ruleCache":[]}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `dns` | 所有服务器均不应答的 [DNS 组](/zh-cn/dns/configuration/)，以 `dns_group` 名称标识。直接写在服务器或 TUN 条目中的 DNS 服务器组成名为 `__inline_dns_<n>` 的组。 |
+| `ruleCache` | 当前内容在内存中但不在 `rule_cache_dir` 中的远程规则集，以其[名称](/zh-cn/routing/remote-sources/#日志中的名称)标识。 |
+| `error` | 首次失败的类型：[重新加载错误](#重新加载状态)的 `kind`，或 `connection_refused`、`connection_lost`、`network_unreachable`、`host_unreachable`、`storage_full`、`read_only_filesystem`。错误消息可能引用 URL，因此只写入日志。 |
+
+状态来自 shoes 本来就要发出的查询；它不会自行发送查询，因此空闲的组保持上次的状态：
+
+- 当一个查询在超时时间内未从组内任何服务器得到应答，且自该查询开始后没有其他查询得到应答时，该组视为故障。
+- 收到第一个应答后即恢复。任何 DNS 响应都算应答，包括针对某个名称的 NXDOMAIN 和 SERVFAIL；来自缓存的结果不算。
+- 因被丢弃或期限更短而在超时之前结束的查询，或触及 shoes 自身限制的查询，两者都不算。
+- 通过 `system` 的查询失败时，无法与名称不存在区分，因此不会报告故障。没有 `dns_servers` 的组不受监视。
+
+每次下载后都会重试保存，无论内容是否变化。重新加载会保留这两种状态。消息报告最新状态，因此几次快速变化可能合并为一条。
+连接断开或 shoes 重启后，请重新打开该流。该流计入 16 个订阅的上限。
+
 ## API行为
 
 支持的端点：`/version`、只读 `/configs`、`/proxies`、`/group`、选择器 PUT、节点/组 `/delay`、只读 `/rules`、`/connections` 快照和 DELETE 取消，以及 WebSocket/NDJSON `/traffic`、`/memory` 和 `/logs`。提供者集合返回`{"providers":{}}`。流量计数器测量出站应用程序负载，而不是标头、填充或重传。排除探针、内部DNS/承载层流量以及未经身份验证的伪装/后备转发；合成假 DNS 答案和 ICMP 不表示为连接。连接速度由仪表板从连续的字节计数器得出。过程/GeoIP 数据不是捏造的。

@@ -112,12 +112,11 @@ pub(crate) async fn prepare(
                 ),
             )
         })?;
-        let digest = downloaded.loaded.digest;
-        let retained_bytes = downloaded.loaded.retained_bytes();
-        memory.insert(source.path.clone(), downloaded.loaded);
-        budget.charge(retained_bytes, 0)?;
+        let loaded = downloaded.loaded;
+        memory.insert(source.path.clone(), loaded.clone());
+        budget.charge(loaded.retained_bytes(), 0)?;
         if persistent {
-            save_cache(&source, downloaded.bytes, digest, lease.clone()).await;
+            save_cache(&source, downloaded.bytes, &loaded, lease.clone()).await;
         }
     }
     Ok((configs, memory))

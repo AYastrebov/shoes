@@ -397,6 +397,43 @@ nothing. The stream counts toward the limit of 16 subscriptions.
 No ranges are stored for these endpoints; they are read from the loaded rules on
 each request. A response is limited to 32 MiB.
 
+## Health
+
+`GET /shoes/health` tells when something fails that the configuration cannot show:
+DNS servers that do not answer, and a downloaded rule list that could not be saved.
+It is a WebSocket, or without an upgrade a stream of one JSON object per line, like
+`/traffic`, with the same authentication. It sends the current state as soon as it
+is opened, then one message per transition. Nothing is sent while nothing changes:
+
+```json
+{"dns":[],"ruleCache":[]}
+{"dns":[{"name":"main","error":"timed_out"}],"ruleCache":[]}
+{"dns":[],"ruleCache":[]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `dns` | The [DNS groups](/dns/configuration/) none of whose servers answers, by `dns_group` name. Servers written into a server or TUN entry form a group named `__inline_dns_<n>`. |
+| `ruleCache` | The remote rule sets whose current content is in memory but not in `rule_cache_dir`, by their [name](/routing/remote-sources/#names-in-logs). |
+| `error` | The kind of the first failure: a `kind` of [reload errors](#reload-status), `connection_refused`, `connection_lost`, `network_unreachable`, `host_unreachable`, `storage_full` or `read_only_filesystem`. Messages can quote URLs, so only the log has them. |
+
+The state follows from the queries that shoes makes anyway; it sends none of its
+own, so an idle group keeps its last state:
+
+- A group fails when a query got no answer from any of its servers within their
+  timeouts, and no other query was answered since it started.
+- It works again at the first answer. Any DNS response is one, including NXDOMAIN
+  and SERVFAIL, which say something about a name; an answer from the cache is not.
+- A query that ended before those timeouts because it was dropped or had a shorter
+  deadline, or that hit a limit of shoes, counts as neither.
+- Lookups through `system` cannot be told apart from a missing name when they fail,
+  so they never report a failure. Groups without `dns_servers` are not watched.
+
+Saving is retried after every download, changed or not. A reload keeps both states.
+Messages report the latest state, so several quick changes can arrive as one. After
+a lost connection or a restart of shoes, open the stream again. It counts toward the
+limit of 16 subscriptions.
+
 ## API behavior
 
 Supported endpoints: `/version`, read-only `/configs`, `/proxies`, `/group`,

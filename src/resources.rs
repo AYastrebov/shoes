@@ -195,18 +195,23 @@ impl std::fmt::Display for ResourceExhausted {
 
 impl std::error::Error for ResourceExhausted {}
 
-pub(crate) fn is_exhausted(mut error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn is_exhausted(error: &(dyn std::error::Error + 'static)) -> bool {
+    find_cause::<ResourceExhausted>(error).is_some()
+}
+
+pub(crate) fn find_cause<'a, T: std::error::Error + 'static>(
+    mut error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a T> {
     loop {
-        if error.is::<ResourceExhausted>() {
-            return true;
+        if let Some(found) = error.downcast_ref() {
+            return Some(found);
         }
         // io::Error::source can skip the wrapped error itself.
         let source = match error.downcast_ref::<std::io::Error>() {
             Some(error) => error.get_ref().map(|inner| inner as &dyn std::error::Error),
             None => error.source(),
         };
-        let Some(source) = source else { return false };
-        error = source;
+        error = source?;
     }
 }
 

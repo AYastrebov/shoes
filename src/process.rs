@@ -381,6 +381,17 @@ async fn prepare_tracking(
             rules,
             leaf_udp_support,
             rule_sets: std::mem::take(&mut validated.rule_sets).into(),
+            health: crate::control::health::Health {
+                dns: dns.faults(),
+                rule_cache: validated
+                    .remote_rules
+                    .iter()
+                    .filter_map(|source| {
+                        let loaded = memory.get(&source.path)?;
+                        Some((source.label(), loaded.unsaved.clone()))
+                    })
+                    .collect(),
+            },
             probes: crate::control::probes::ProbeState::new(
                 dns.get_or_create_default(),
                 dns.forbidden_ranges().to_vec(),
