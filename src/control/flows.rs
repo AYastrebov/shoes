@@ -292,6 +292,18 @@ impl FlowRegistry {
         }
     }
 
+    /// Payload bytes of all flows, open and closed: upload, then download.
+    pub fn totals(&self) -> (u64, u64) {
+        let state = self.state.lock();
+        state.entries.values().fold(
+            (state.closed_upload, state.closed_download),
+            |(upload, download), entry| {
+                let open = entry.counters.totals();
+                (upload + open.0, download + open.1)
+            },
+        )
+    }
+
     pub fn snapshot(&self, memory: u64) -> ConnectionsSnapshot {
         let (sequence, entries, mut upload_total, mut download_total) = {
             let mut state = self.state.lock();

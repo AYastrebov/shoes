@@ -23,6 +23,7 @@ struct ApiState {
     tasks: TaskTracker,
     cancel: CancellationToken,
     snapshots: Arc<tokio::sync::Semaphore>,
+    lists: Arc<streams::Lists>,
 }
 
 pub struct ApiService {
@@ -40,6 +41,7 @@ impl ApiService {
             samples,
             tasks: TaskTracker::new(),
             snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
+            lists: Default::default(),
         });
         state.runtime.logs.install();
         state.tasks.spawn(streams::sample(state.clone(), sender));

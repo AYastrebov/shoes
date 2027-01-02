@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -15,7 +16,21 @@ use tokio_util::sync::CancellationToken;
 
 use super::{ApiState, json_bytes};
 
+/// How often samples are made. Connection subscribers with this interval share one list.
+const SHARED_INTERVAL: Duration = Duration::from_secs(1);
+
+/// What the serialized connection lists of one controller share.
+#[derive(Default)]
+pub struct Lists {
+    /// Held by each subscriber that is sent the shared list.
+    readers: Arc<()>,
+    /// The latest list exceeded the response limit, which is logged once.
+    oversized: AtomicBool,
+}
+
 pub struct Sample {
+    /// Of `connections`. 0 when nobody reads the shared list and it was not made;
+    /// every subscriber has seen a later one by then.
     sequence: u64,
     pub connections: Result<Bytes, Arc<io::Error>>,
     pub traffic: Bytes,
@@ -40,8 +55,6 @@ impl Sample {
 struct SerializedConnections {
     sequence: u64,
     bytes: Result<Bytes, Arc<io::Error>>,
-    upload_total: u64,
-    download_total: u64,
 }
 
 impl SerializedConnections {
@@ -49,8 +62,6 @@ impl SerializedConnections {
         Self {
             sequence: snapshot.sequence,
             bytes: json_bytes(&snapshot).map_err(Arc::new),
-            upload_total: snapshot.upload_total,
-            download_total: snapshot.download_total,
         }
     }
 }
@@ -58,20 +69,29 @@ impl SerializedConnections {
 async fn snapshot(
     flows: Arc<crate::control::flows::FlowRegistry>,
     gate: Arc<tokio::sync::Semaphore>,
+    lists: &Lists,
     rss: u64,
 ) -> io::Result<SerializedConnections> {
     let permit = gate.acquire_owned().await.map_err(io::Error::other)?;
-    tokio::task::spawn_blocking(move || {
+    let snapshot = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         SerializedConnections::new(flows.snapshot(rss))
     })
     .await
-    .map_err(io::Error::other)
+    .map_err(io::Error::other)?;
+    let oversized = snapshot.bytes.is_err();
+    if !lists.oversized.swap(oversized, Ordering::Relaxed) && oversized {
+        log::warn!(
+            "Clash API connection snapshot exceeds response limit; retaining complete tracking"
+        );
+    }
+    Ok(snapshot)
 }
 
 pub(super) async fn connections(state: &ApiState) -> io::Result<Bytes> {
     let rss = state.samples.borrow().rss;
-    snapshot(state.runtime.flows.clone(), state.snapshots.clone(), rss)
+    let (flows, gate) = (state.runtime.flows.clone(), state.snapshots.clone());
+    snapshot(flows, gate, &state.lists, rss)
         .await?
         .bytes
         .map_err(|error| io::Error::new(error.kind(), error))
@@ -79,13 +99,12 @@ pub(super) async fn connections(state: &ApiState) -> io::Result<Bytes> {
 
 pub async fn sample(state: Arc<ApiState>, sender: watch::Sender<Sample>) {
     let mut interval = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(1),
-        Duration::from_secs(1),
+        tokio::time::Instant::now() + SHARED_INTERVAL,
+        SHARED_INTERVAL,
     );
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (mut previous_upload, mut previous_download, mut rss) = (0, 0, 0);
     let mut previous = Instant::now();
-    let mut oversized = false;
     let mut rss_failed = false;
     loop {
         tokio::select! { _ = state.cancel.cancelled() => return, _ = interval.tick() => {} }
@@ -100,15 +119,7 @@ pub async fn sample(state: Arc<ApiState>, sender: watch::Sender<Sample>) {
             }
             None => {}
         }
-        let Ok(SerializedConnections {
-            sequence,
-            bytes: connections,
-            upload_total,
-            download_total,
-        }) = snapshot(state.runtime.flows.clone(), state.snapshots.clone(), rss).await
-        else {
-            return;
-        };
+        let (upload_total, download_total) = state.runtime.flows.totals();
         let elapsed = previous.elapsed().as_secs_f64();
         previous = Instant::now();
         let upload_rate = (upload_total.saturating_sub(previous_upload) as f64 / elapsed) as u64;
@@ -122,19 +133,21 @@ pub async fn sample(state: Arc<ApiState>, sender: watch::Sender<Sample>) {
         }))
         .expect("bounded traffic DTO");
         (previous_upload, previous_download) = (upload_total, download_total);
-        if connections.is_err() && !oversized {
-            log::warn!(
-                "Clash API connection snapshot exceeds response limit; retaining complete tracking"
-            );
-        }
-        oversized = connections.is_err();
-        sender.send_replace(Sample {
-            sequence,
-            connections,
+        let mut sample = Sample {
             traffic,
             memory: json_bytes(&json!({"inuse":rss,"oslimit":0})).unwrap(),
             rss,
-        });
+            ..Sample::initial()
+        };
+        // The list costs far more than the totals, so it is made only to be read.
+        if Arc::strong_count(&state.lists.readers) > 1 {
+            let (flows, gate) = (state.runtime.flows.clone(), state.snapshots.clone());
+            let Ok(list) = snapshot(flows, gate, &state.lists, rss).await else {
+                return;
+            };
+            (sample.sequence, sample.connections) = (list.sequence, list.bytes);
+        }
+        sender.send_replace(sample);
     }
 }
 
@@ -204,6 +217,8 @@ struct Source {
     logs: Option<tokio::sync::broadcast::Receiver<crate::control::logs::LogEvent>>,
     interval: tokio::time::Interval,
     snapshots: Arc<tokio::sync::Semaphore>,
+    lists: Arc<Lists>,
+    _reader: Option<Arc<()>>,
     activated: watch::Receiver<()>,
     rule_sets_revision: Option<String>,
 }
@@ -219,6 +234,10 @@ impl Source {
             matches!(subscription.kind, Kind::Logs).then(|| state.runtime.logs.sender.subscribe());
         let mut samples = state.samples.clone();
         samples.borrow_and_update();
+        // Before the first frame, so the next shared list is already made for it.
+        let reader = (matches!(subscription.kind, Kind::Connections)
+            && subscription.interval == SHARED_INTERVAL)
+            .then(|| state.lists.readers.clone());
         // Subscribed before the first read, so no activation falls between them.
         let activated = state.runtime.activated.subscribe();
         Self {
@@ -232,6 +251,8 @@ impl Source {
             logs,
             interval,
             snapshots: state.snapshots.clone(),
+            lists: state.lists.clone(),
+            _reader: reader,
         }
     }
 
@@ -252,13 +273,13 @@ impl Source {
                 }
             },
             Kind::Connections => {
-                if self.first || self.subscription.interval != Duration::from_secs(1) {
+                if self.first || self.subscription.interval != SHARED_INTERVAL {
                     if !self.first {
                         self.interval.tick().await;
                     }
                     let rss = self.samples.borrow().rss;
-                    let snapshot =
-                        snapshot(self.runtime.flows.clone(), self.snapshots.clone(), rss).await?;
+                    let (flows, gate) = (self.runtime.flows.clone(), self.snapshots.clone());
+                    let snapshot = snapshot(flows, gate, &self.lists, rss).await?;
                     self.first = false;
                     self.last_sequence = snapshot.sequence;
                     return snapshot
@@ -441,6 +462,7 @@ mod tests {
                     tasks: Default::default(),
                     cancel: CancellationToken::new(),
                     snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
+                    lists: Default::default(),
                 });
                 let context = FlowContext {
                     registry: service.runtime.flows.clone(),
@@ -545,6 +567,7 @@ mod tests {
             tasks: Default::default(),
             cancel: CancellationToken::new(),
             snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
+            lists: Default::default(),
         });
         let (_client, server) = tokio::io::duplex(1);
         let server = hyper_tungstenite::WebSocketStream::from_raw_socket(
@@ -586,6 +609,7 @@ mod tests {
             tasks: Default::default(),
             cancel: CancellationToken::new(),
             snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
+            lists: Default::default(),
         });
         let (sender, receiver) = mpsc::channel(1);
         let connection = CancellationToken::new();
@@ -624,6 +648,7 @@ mod tests {
                 tasks: Default::default(),
                 cancel: CancellationToken::new(),
                 snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
+                lists: Default::default(),
             });
             let (client, server) = tokio::io::duplex(4096);
             let server = hyper_tungstenite::WebSocketStream::from_raw_socket(
@@ -684,6 +709,7 @@ mod tests {
             tasks: Default::default(),
             cancel: CancellationToken::new(),
             snapshots: Arc::new(tokio::sync::Semaphore::new(0)),
+            lists: Default::default(),
         };
         let mut source = Source::new(
             &state,
@@ -710,6 +736,7 @@ mod tests {
             tasks: Default::default(),
             cancel: CancellationToken::new(),
             snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
+            lists: Default::default(),
         };
         let mut source = Source::new(
             &state,
@@ -752,6 +779,9 @@ mod tests {
         let next = source.next();
         tokio::pin!(next);
         assert!(next.as_mut().now_or_never().is_none());
+        // A sample made without a list is passed over too.
+        sender.send_replace(Sample::initial());
+        assert!(next.as_mut().now_or_never().is_none());
 
         let newer = SerializedConnections::new(state.runtime.flows.snapshot(0));
         sender.send_replace(Sample {
@@ -761,5 +791,119 @@ mod tests {
         });
         let second: serde_json::Value = serde_json::from_slice(&next.await.unwrap()).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_shared_list_is_made_only_while_it_is_read() {
+        let service = ControlService::new(Default::default()).unwrap();
+        let (sender, samples) = watch::channel(Sample::initial());
+        let state = Arc::new(ApiState {
+            runtime: service.runtime.clone(),
+            samples,
+            tasks: Default::default(),
+            cancel: CancellationToken::new(),
+            snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
+            lists: Default::default(),
+        });
+        let flows = &state.runtime.flows;
+        let guard = FlowContext {
+            registry: flows.clone(),
+            generation: 1,
+            inbound: "test".into(),
+            scope: "root".into(),
+            protocol: "Socks5".into(),
+        }
+        .register(
+            "tcp",
+            &crate::address::NetLocation::from_str("example.com:80", None)
+                .unwrap()
+                .into(),
+            Vec::new(),
+            "all",
+            FlowInfo::default(),
+        );
+        guard.entry.counters.upload(10);
+        let source = |path: &str, interval: &str| {
+            let query = HashMap::from([("interval".to_owned(), interval.to_owned())]);
+            Source::new(&state, Subscription::parse(path, &query).unwrap())
+        };
+        async fn next(source: &mut Source) -> serde_json::Value {
+            let frame = tokio::time::timeout(Duration::from_secs(3), source.next());
+            serde_json::from_slice(&frame.await.unwrap().unwrap()).unwrap()
+        }
+        let task =
+            tokio_util::task::AbortOnDropHandle::new(tokio::spawn(sample(state.clone(), sender)));
+
+        // Totals, rates and memory need no list. Neither does a subscriber that makes its own.
+        let mut traffic = source("traffic", "1000");
+        let mut memory = source("memory", "1000");
+        let mut slow = source("connections", "60000");
+        assert_eq!(next(&mut slow).await["uploadTotal"], 10);
+        assert_eq!(next(&mut traffic).await["upTotal"], 10);
+        drop(guard);
+        let second = next(&mut traffic).await;
+        assert_eq!((&second["up"], &second["upTotal"]), (&json!(0), &json!(10)));
+        assert_eq!(next(&mut memory).await["inuse"], 0);
+        assert!(next(&mut memory).await["inuse"].as_u64().unwrap() > 0);
+        assert_eq!(flows.snapshot(0).sequence, 2);
+        // One who subscribes just before such a sample is published passes over it.
+        assert_eq!(state.samples.borrow().sequence, 0);
+        drop(slow);
+
+        // The first frame is the subscriber's own, the following ones come every second.
+        let mut reader = source("connections", "1000");
+        let started = tokio::time::Instant::now();
+        assert_eq!(next(&mut reader).await["uploadTotal"], 10);
+        assert!(started.elapsed() < Duration::from_millis(100));
+        for frames in 1..=2 {
+            assert_eq!(next(&mut reader).await["uploadTotal"], 10);
+            assert!(started.elapsed() < Duration::from_millis(frames * 1000 + 100));
+        }
+        assert_eq!(flows.snapshot(0).sequence, 6);
+
+        drop(reader);
+        for _ in 0..3 {
+            next(&mut traffic).await;
+        }
+        assert_eq!(flows.snapshot(0).sequence, 7);
+        state.cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_oversized_list_is_noted_until_one_fits() {
+        let service = ControlService::new(Default::default()).unwrap();
+        let (_sender, samples) = watch::channel(Sample::initial());
+        let state = ApiState {
+            runtime: service.runtime.clone(),
+            samples,
+            tasks: Default::default(),
+            cancel: CancellationToken::new(),
+            snapshots: Arc::new(tokio::sync::Semaphore::new(2)),
+            lists: Default::default(),
+        };
+        let guard = FlowContext {
+            registry: state.runtime.flows.clone(),
+            generation: 1,
+            inbound: "test".into(),
+            scope: "root".into(),
+            protocol: "Socks5".into(),
+        }
+        .register(
+            "tcp",
+            &crate::address::NetLocation::from_str("example.com:80", None)
+                .unwrap()
+                .into(),
+            vec!["x".repeat(32 * 1024 * 1024)],
+            "all",
+            FlowInfo::default(),
+        );
+        // No subscriber is needed: whichever list is too long is noted.
+        let error = connections(&state).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+        assert!(state.lists.oversized.load(Ordering::Relaxed));
+        drop(guard);
+        connections(&state).await.unwrap();
+        assert!(!state.lists.oversized.load(Ordering::Relaxed));
     }
 }
