@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The UDP state that a TUN or WireGuard inbound keeps for a client port is freed with its last flow instead of after five minutes, and that of a closed flow at once instead of within 30 seconds.
 - A UDP flow through a TUN or WireGuard inbound no longer holds a 64 KiB read buffer of its own; flows share one per worker thread.
 - A new UDP flow through a TUN or WireGuard inbound is no longer refused when `max_udp_destinations` is reached. The flow that has been silent for longest is closed for it, first among those whose client did not send again after a reply. One client that contacts thousands of addresses, such as BitTorrent, used to keep everybody else out until its flows idled away. See [resource limits and device framing](https://shoes-rs.github.io/config/tun/#resource-limits-and-device-framing).
 - A reload no longer closes the connections passing through a TUN when only its `rules`, `sniff`, `dns` or `dns_hijack` changed, or the rule lists they use. The running stack takes the new settings for new connections and UDP flows, and open ones keep their route. This covers file changes, remote list updates, SIGHUP and rollback. Managed TUNs (`auto_route`) still restart. See [hot reloading](https://shoes-rs.github.io/operations/reload/).

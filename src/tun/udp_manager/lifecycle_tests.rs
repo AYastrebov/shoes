@@ -558,64 +558,6 @@ async fn empty_udp_reply_does_not_close_destination() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn reply_only_sessions_expire_only_after_inactivity() {
-    let (_input, from_tun) = mpsc::channel(1);
-    let (to_tun, mut output) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let mut manager = TunUdpManager::new(
-        reader,
-        writer,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
-    );
-    let (tx, _rx) = mpsc::channel(1);
-    let (alive, mut closed) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        let _alive = alive;
-        std::future::pending::<()>().await;
-    });
-    let local = "10.0.0.2:1234".parse().unwrap();
-    manager.sessions.push(
-        local,
-        Session {
-            tx,
-            handle,
-            last_active: Instant::now(),
-        },
-    );
-    let responses = manager.response_tx.clone();
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(manager.run());
-    for _ in 0..12 {
-        tokio::time::advance(Duration::from_secs(30)).await;
-        responses
-            .send((
-                PacketBuffer::copy_from_slice(b""),
-                "1.1.1.1:443".parse().unwrap(),
-                local,
-            ))
-            .await
-            .unwrap();
-        output.recv().await.unwrap();
-        assert!(matches!(
-            closed.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-    }
-    tokio::time::advance(SESSION_TIMEOUT + Duration::from_secs(31)).await;
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), closed)
-            .await
-            .unwrap()
-            .is_err()
-    );
-    tasks.shutdown().await;
-}
-
 #[tokio::test]
 async fn lru_eviction_aborts_stalled_session() {
     let marker = Arc::new(());
@@ -627,8 +569,8 @@ async fn lru_eviction_aborts_stalled_session() {
             handle: tokio::spawn(async move {
                 let _marker = marker;
                 std::future::pending::<()>().await;
-            }),
-            last_active: Instant::now(),
+            })
+            .abort_handle(),
         }
     };
     let mut sessions = LruCache::new(NonZeroUsize::new(1).unwrap());
@@ -923,6 +865,32 @@ async fn a_new_destination_replaces_the_silent_one_at_the_limit() {
             assert_eq!(slots.snapshot().active, 1);
         }
     }
+}
+
+#[tokio::test]
+async fn a_session_ends_with_its_last_flow() {
+    let (_input, from_tun) = mpsc::channel(1);
+    let (to_tun, _output) = mpsc::channel(1);
+    let mut manager = limited_manager(1, from_tun, to_tun);
+    let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut send = |port: u16| {
+        manager.handle_packet(
+            ([10, 0, 0, 2], port).into(),
+            remote.local_addr().unwrap(),
+            PacketBuffer::copy_from_slice(b"ping"),
+        );
+    };
+    send(1234);
+    remote.recv_from(&mut [0; 16]).await.unwrap();
+    // Takes the only place, so the first session is left without a flow.
+    send(1235);
+    let ended = tokio::time::timeout(Duration::from_secs(5), manager.session_tasks.join_next())
+        .await
+        .expect("the session outlived its flow")
+        .unwrap();
+    manager.session_ended(ended);
+    assert_eq!(manager.sessions.len(), 1);
+    assert!(manager.sessions.contains(&([10, 0, 0, 2], 1235).into()));
 }
 
 #[tokio::test]
