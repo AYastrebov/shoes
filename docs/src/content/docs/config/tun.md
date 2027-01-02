@@ -73,10 +73,19 @@ connection count applies. These limits are separate from
 flow, one source address and port talking to one destination, is closed after
 this many seconds without a datagram in either direction; the next datagram opens
 a new one. The default is 120 and the accepted range is 1 to 86,400. An open flow
-holds a socket or stream, a 64 KiB read buffer and its place in any
-`max_udp_destinations` limit, so longer timeouts retain more memory. The proxy
-server, or a NAT on the path, may drop an idle flow sooner. A reload closes open
-flows, and new flows use the new value.
+holds a socket or stream and its place in any `max_udp_destinations` limit, so
+longer timeouts retain more memory. The proxy server, or a NAT on the path, may
+drop an idle flow sooner. A reload that changes the value closes open flows, and
+new flows use the new value.
+
+At `max_udp_destinations` a new flow takes the place of an open one: the one
+silent for longest among those whose client has not sent again after a reply, as
+with connection tracking. Flows that go on in both directions are closed for a new
+one only once they hold more than three quarters of the limit, again the longest
+silent first. Set this limit where clients share the process file descriptor
+limit: without it, one client that contacts thousands of addresses can take every
+descriptor, and no TCP connection opens until those flows idle away.
+`max_udp_destinations_per_session` still refuses the flow.
 
 UDP replies wait for capacity in the bounded response and TUN-output queues
 rather than dropping packets when a burst briefly fills either queue. Upload
@@ -140,8 +149,9 @@ Set `mtu` to the MTU the host gives the interface: it sizes the packets the
 stack sends and accepts.
 
 The device stays open across [reloads](/operations/reload/), including SIGHUP,
-so its interface index, addresses and routes survive them. The stack itself
-restarts, which closes the connections passing through it. Removing the entry
+so its interface index, addresses and routes survive them. Connections passing
+through it survive too, unless the reload changes a setting that the
+[stack is built from](/operations/reload/), such as `mtu`. Removing the entry
 closes the device. A reload that changes `external_configuration` or
 `segmentation_offload` for an open device is rejected, because the device would
 have to be reopened: restart shoes to apply it.

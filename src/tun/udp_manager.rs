@@ -5,21 +5,23 @@
 //! via channel. This eliminates the busy-polling loop that previously caused
 //! CPU runaway under high-churn UDP workloads.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::StreamExt;
 use log::debug;
 use lru::LruCache;
 use tokio::io::ReadBuf;
-use tokio::sync::mpsc;
-use tokio::time::{Instant, interval};
+use tokio::sync::{mpsc, watch};
+use tokio::task::{AbortHandle, JoinError, JoinSet};
+use tokio::time::Instant;
 
 use crate::address::{Address, NetLocation};
 use crate::async_stream::AsyncMessageStream;
@@ -28,12 +30,10 @@ use crate::config::tun::TunResourceLimits;
 use crate::resolver::Resolver;
 use crate::resources::{Budget, BudgetPermit};
 
+use super::live::Routes;
 use super::packet::PacketBuffer;
+use super::udp_flows::{Flow, FlowTable};
 use super::udp_handler::{UdpMessage, UdpReader, UdpWriter};
-
-/// Session timeout - sessions without activity are expired, later when the
-/// configured flow idle timeout requires it
-const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Holds an upload burst while the next task is waiting to be scheduled.
 const CHANNEL_SIZE: usize = 128;
@@ -64,13 +64,14 @@ pub struct TunUdpManager {
     reader: UdpReader,
     writer: UdpWriter,
     sessions: LruCache<SocketAddr, Session>,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
+    /// The tasks of `sessions`. Each ends with its last flow and returns its key.
+    session_tasks: JoinSet<SocketAddr>,
+    routes: watch::Receiver<Routes>,
     /// Receives responses from destination tasks (across all sessions)
     response_rx: mpsc::Receiver<UdpMessage>,
     /// Cloned into each session, then into each destination task
     response_tx: mpsc::Sender<UdpMessage>,
-    destination_slots: Arc<Budget>,
+    flows: Arc<FlowTable>,
     destinations_per_session: Option<usize>,
     queued_bytes: Arc<Budget>,
     compact_payloads: bool,
@@ -97,10 +98,8 @@ impl QueuedPacket {
 struct Session {
     /// Channel to send outgoing packets to the session task
     tx: mpsc::Sender<(SocketAddr, QueuedPacket)>,
-    /// Handle to the session task
-    handle: tokio::task::JoinHandle<()>,
-    /// Last activity time
-    last_active: Instant,
+    /// Aborted on drop to terminate the session task immediately
+    handle: AbortHandle,
 }
 
 impl Session {
@@ -117,7 +116,7 @@ impl Drop for Session {
 
 impl TunUdpManager {
     pub(crate) fn destination_counter(&self) -> Arc<Budget> {
-        self.destination_slots.clone()
+        self.flows.slots().clone()
     }
 
     /// Create a new TUN UDP manager.
@@ -126,6 +125,20 @@ impl TunUdpManager {
         writer: UdpWriter,
         proxy_selector: Arc<ClientProxySelector>,
         resolver: Arc<dyn Resolver>,
+        limits: TunResourceLimits,
+    ) -> Self {
+        let routes = Routes {
+            proxy_selector,
+            resolver,
+        };
+        Self::with_routes(reader, writer, routes.fixed(), limits)
+    }
+
+    /// Like [`Self::new`], with routes a reload can replace.
+    pub(crate) fn with_routes(
+        reader: UdpReader,
+        writer: UdpWriter,
+        routes: watch::Receiver<Routes>,
         limits: TunResourceLimits,
     ) -> Self {
         let (response_tx, response_rx) = mpsc::channel(RESPONSE_CHANNEL_SIZE);
@@ -138,11 +151,13 @@ impl TunUdpManager {
             reader,
             writer,
             sessions,
-            proxy_selector,
-            resolver,
+            session_tasks: JoinSet::new(),
+            routes,
             response_rx,
             response_tx,
-            destination_slots: Arc::new(Budget::new(limits.max_udp_destinations)),
+            flows: Arc::new(FlowTable::new(Arc::new(Budget::new(
+                limits.max_udp_destinations,
+            )))),
             destinations_per_session: limits.max_udp_destinations_per_session,
             queued_bytes: Arc::new(Budget::new(limits.max_udp_queued_bytes)),
             compact_payloads: limits.max_udp_queued_bytes.is_some(),
@@ -159,15 +174,11 @@ impl TunUdpManager {
     pub async fn run(mut self) -> io::Result<()> {
         debug!("[TunUdpManager] Starting");
 
-        let mut cleanup_interval = interval(Duration::from_secs(30));
-
         loop {
             tokio::select! {
                 // Handle responses from destination tasks (write to TUN)
                 Some((payload, src_addr, dst_addr)) = self.response_rx.recv() => {
-                    if let Some(session) = self.sessions.get_mut(&dst_addr) {
-                        session.last_active = Instant::now();
-                    }
+                    self.sessions.promote(&dst_addr);
                     debug!(
                         "[TunUdpManager] Response: {} -> {} ({} bytes)",
                         src_addr, dst_addr, payload.len()
@@ -199,10 +210,7 @@ impl TunUdpManager {
                     }
                 }
 
-                // Periodic cleanup
-                _ = cleanup_interval.tick() => {
-                    self.cleanup_sessions();
-                }
+                Some(ended) = self.session_tasks.join_next() => self.session_ended(ended),
             }
         }
 
@@ -227,8 +235,6 @@ impl TunUdpManager {
             return;
         };
         if let Some(session) = self.sessions.get_mut(&local_addr) {
-            session.last_active = Instant::now();
-
             if !session.is_alive() {
                 debug!(
                     "[TunUdpManager] Session for {} died, recreating",
@@ -271,43 +277,35 @@ impl TunUdpManager {
 
         let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
 
-        let handle = crate::network_tasks::spawn(session_task(
-            peer_addr,
-            rx,
-            self.response_tx.clone(),
-            self.proxy_selector.clone(),
-            self.resolver.clone(),
-            self.destination_slots.clone(),
-            self.destinations_per_session,
-            self.idle_timeout,
-        ));
+        let handle = crate::network_tasks::spawn_in(
+            &mut self.session_tasks,
+            session_task(
+                peer_addr,
+                rx,
+                self.response_tx.clone(),
+                self.routes.clone(),
+                self.flows.clone(),
+                self.destinations_per_session,
+                self.idle_timeout,
+            ),
+        );
 
-        let session = Session {
-            tx,
-            handle,
-            last_active: Instant::now(),
-        };
-
-        self.sessions.push(peer_addr, session);
+        self.sessions.push(peer_addr, Session { tx, handle });
     }
 
-    /// Clean up expired and dead sessions.
-    fn cleanup_sessions(&mut self) {
-        let now = Instant::now();
-        // A session must outlive its destinations, whose idle clocks start
-        // only after a setup that takes up to WRITE_TIMEOUT.
-        let session_timeout = SESSION_TIMEOUT.max(self.idle_timeout + WRITE_TIMEOUT);
-        let expired: Vec<SocketAddr> = self
-            .sessions
-            .iter()
-            .filter(|(_, session)| {
-                !session.is_alive() || now.duration_since(session.last_active) > session_timeout
-            })
-            .map(|(addr, _)| *addr)
-            .collect();
-
-        for addr in expired {
-            debug!("[TunUdpManager] Removing expired session for {}", addr);
+    fn session_ended(&mut self, ended: Result<SocketAddr, JoinError>) {
+        // A task that panicked returns no key.
+        let ended = ended.ok().or_else(|| {
+            let mut sessions = self.sessions.iter();
+            sessions.find_map(|(addr, session)| (!session.is_alive()).then_some(*addr))
+        });
+        // The key may already belong to a new session.
+        if let Some(addr) = ended
+            && self
+                .sessions
+                .peek(&addr)
+                .is_some_and(|session| !session.is_alive())
+        {
             self.sessions.pop(&addr);
         }
     }
@@ -321,7 +319,9 @@ struct DestinationEntry {
     /// Sends write requests to the destination task
     write_tx: mpsc::Sender<QueuedPacket>,
     /// Aborted on drop to terminate the destination task immediately
-    handle: tokio::task::JoinHandle<()>,
+    handle: AbortHandle,
+    /// Queries answered here, not a flow: they move to new routes at once.
+    local_dns: bool,
 }
 
 impl Drop for DestinationEntry {
@@ -334,26 +334,30 @@ impl Drop for DestinationEntry {
 ///
 /// Routes outbound packets to per-destination tasks and lets those tasks
 /// forward responses directly to the TUN manager. The select loop is fully
-/// event-driven with no polling.
+/// event-driven with no polling. Ends with its last flow and returns its key,
+/// so that a client that uses a new port for every datagram leaves nothing behind.
 #[allow(clippy::too_many_arguments)]
 async fn session_task(
     peer_addr: SocketAddr,
     mut rx: mpsc::Receiver<(SocketAddr, QueuedPacket)>,
     response_tx: mpsc::Sender<UdpMessage>,
-    proxy_selector: Arc<ClientProxySelector>,
-    resolver: Arc<dyn Resolver>,
-    destination_slots: Arc<Budget>,
+    mut routes: watch::Receiver<Routes>,
+    flows: Arc<FlowTable>,
     destinations_per_session: Option<usize>,
     idle_timeout: Duration,
-) {
+) -> SocketAddr {
     debug!("[TunUdpSession {}] Starting", peer_addr);
 
     let mut destinations: HashMap<NetLocation, DestinationEntry> = HashMap::new();
     // Flows whose route waits for the rest of a QUIC ClientHello.
     let mut probing: HashMap<NetLocation, Probing> = HashMap::new();
-    let mut cleanup_interval = interval(Duration::from_secs(30));
+    let mut tasks = JoinSet::new();
+    let mut started = false;
 
     loop {
+        if started && destinations.is_empty() && probing.is_empty() && rx.is_empty() {
+            break;
+        }
         let probe_deadline = probing.values().map(|pending| pending.deadline).min();
         tokio::select! {
             packet = rx.recv() => {
@@ -362,15 +366,23 @@ async fn session_task(
                     break;
                 };
 
+                started = true;
                 let dest = socket_addr_to_net_location(dest_addr);
+
+                // A client can send every query from one port, so its DNS
+                // flow might never go idle and would keep the old answers.
+                if routes.has_changed().unwrap_or(false) {
+                    routes.mark_unchanged();
+                    destinations.retain(|_, entry| !entry.local_dns);
+                }
 
                 if let Some(pending) = probing.get_mut(&dest) {
                     pending.probe.feed(&packet.payload);
                     pending.packets.push(packet);
-                    if !pending.probe.needs_more(&proxy_selector) {
+                    if !pending.probe.needs_more(&pending.routes.proxy_selector) {
                         let pending = probing.remove(&dest).unwrap();
                         let opened = open_destination(
-                            peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                            peer_addr, &dest, pending, &mut tasks, &flows, &response_tx,
                             idle_timeout,
                         )
                         .await;
@@ -401,11 +413,12 @@ async fn session_task(
                     {
                         continue;
                     }
-                    let Some(permit) = destination_slots.acquire(1) else {
+                    let Some(permit) = flows.admit().await else {
                         continue;
                     };
+                    let routes = routes.borrow().clone();
                     let probe = match crate::routing::ingress::PacketProbe::new(
-                        &proxy_selector, dest.clone(), &packet.payload,
+                        &routes.proxy_selector, dest.clone(), &packet.payload,
                     ) {
                         Ok(probe) => probe,
                         Err(e) => {
@@ -416,9 +429,10 @@ async fn session_task(
                             continue;
                         }
                     };
-                    let waits = probe.needs_more(&proxy_selector);
+                    let waits = probe.needs_more(&routes.proxy_selector);
                     let pending = Probing {
                         probe,
+                        routes,
                         packets: vec![packet],
                         deadline: Instant::now() + crate::sniff::SNIFF_TIMEOUT,
                         permit,
@@ -428,7 +442,7 @@ async fn session_task(
                         continue;
                     }
                     let opened = open_destination(
-                        peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                        peer_addr, &dest, pending, &mut tasks, &flows, &response_tx,
                         idle_timeout,
                     )
                     .await;
@@ -472,7 +486,7 @@ async fn session_task(
                 for dest in expired {
                     let pending = probing.remove(&dest).unwrap();
                     let opened = open_destination(
-                        peer_addr, &dest, pending, &proxy_selector, &resolver, &response_tx,
+                        peer_addr, &dest, pending, &mut tasks, &flows, &response_tx,
                         idle_timeout,
                     )
                     .await;
@@ -482,18 +496,19 @@ async fn session_task(
                 }
             }
 
-            // Remove entries whose tasks have exited (timeout, error, etc.)
-            _ = cleanup_interval.tick() => {
-                destinations.retain(|dest, entry| {
-                    let alive = !entry.handle.is_finished();
-                    if !alive {
-                        debug!(
-                            "[TunUdpSession {}] Removing finished destination {}",
-                            peer_addr, dest
-                        );
-                    }
-                    alive
+            // Remove an entry whose task has exited (timeout, error, etc.)
+            Some(ended) = tasks.join_next() => {
+                // A task that panicked returns no key.
+                let ended = ended.ok().or_else(|| {
+                    let mut entries = destinations.iter();
+                    entries.find_map(|(dest, entry)| entry.handle.is_finished().then(|| dest.clone()))
                 });
+                // The key may already belong to a new flow.
+                if let Some(dest) = ended
+                    && destinations.get(&dest).is_some_and(|entry| entry.handle.is_finished())
+                {
+                    destinations.remove(&dest);
+                }
             }
         }
     }
@@ -502,11 +517,13 @@ async fn session_task(
     // DestinationEntry::Drop. This also fires when the session is
     // abort-cancelled, since tokio drops task locals on cancellation.
     debug!("[TunUdpSession {}] Stopping", peer_addr);
+    peer_addr
 }
 
 /// A new flow and the datagrams held while its route is decided.
 struct Probing {
     probe: crate::routing::ingress::PacketProbe,
+    routes: Routes,
     packets: Vec<QueuedPacket>,
     deadline: Instant,
     permit: BudgetPermit,
@@ -517,20 +534,22 @@ async fn open_destination(
     peer_addr: SocketAddr,
     dest: &NetLocation,
     pending: Probing,
-    proxy_selector: &Arc<ClientProxySelector>,
-    resolver: &Arc<dyn Resolver>,
+    tasks: &mut JoinSet<NetLocation>,
+    flows: &Arc<FlowTable>,
     response_tx: &mpsc::Sender<UdpMessage>,
     idle_timeout: Duration,
 ) -> Option<DestinationEntry> {
     let Probing {
         probe,
+        routes,
         packets,
         permit,
         ..
     } = pending;
+    let local_dns = probe.is_local_dns();
     let setup = tokio::time::timeout(
         WRITE_TIMEOUT,
-        probe.connect(proxy_selector, resolver, Some(peer_addr)),
+        probe.connect(&routes.proxy_selector, &routes.resolver, Some(peer_addr)),
     )
     .await
     .unwrap_or_else(|_| {
@@ -552,15 +571,27 @@ async fn open_destination(
     let source_addr = dest.to_socket_addr_nonblocking()?;
 
     let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
-    let handle = crate::network_tasks::spawn(destination_task(
+    let (flow, closed) = flows.open(permit);
+    let task = destination_task(
         peer_addr,
         source_addr,
         stream,
         write_rx,
         response_tx.clone(),
-        permit,
+        flow,
         idle_timeout,
-    ));
+    );
+    let key = dest.clone();
+    let handle = crate::network_tasks::spawn_in(tasks, async move {
+        tokio::select! {
+            _ = task => {}
+            _ = closed => debug!(
+                "[TunUdpSession {}] Closed {} for a new destination",
+                peer_addr, source_addr
+            ),
+        }
+        key
+    });
 
     debug!(
         "[TunUdpSession {}] Created destination task for {}",
@@ -570,7 +601,29 @@ async fn open_destination(
     for packet in packets {
         let _ = write_tx.try_send(packet);
     }
-    Some(DestinationEntry { write_tx, handle })
+    Some(DestinationEntry {
+        write_tx,
+        handle,
+        local_dns,
+    })
+}
+
+thread_local! {
+    /// The largest datagram, for the one read a thread polls at a time. A buffer
+    /// in every flow would hold 64 KiB for each address a client ever tried.
+    static READ_BUFFER: RefCell<Box<[u8]>> = RefCell::new(vec![0; 65535].into());
+}
+
+fn poll_read_datagram(
+    stream: Pin<&mut dyn AsyncMessageStream>,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<PacketBuffer>> {
+    READ_BUFFER.with_borrow_mut(|buffer| {
+        let mut buf = ReadBuf::new(buffer);
+        stream
+            .poll_read_message(cx, &mut buf)
+            .map_ok(|()| PacketBuffer::copy_from_slice(buf.filled()))
+    })
 }
 
 /// Per-destination task. Owns the proxy stream exclusively, handling both
@@ -583,10 +636,9 @@ async fn destination_task(
     mut stream: Box<dyn AsyncMessageStream>,
     mut write_rx: mpsc::Receiver<QueuedPacket>,
     response_tx: mpsc::Sender<UdpMessage>,
-    _permit: BudgetPermit,
+    mut flow: Flow,
     idle_timeout: Duration,
 ) {
-    let mut read_buf = vec![0u8; 65535];
     let sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(sleep);
     let write_timeout = tokio::time::sleep(WRITE_TIMEOUT);
@@ -595,12 +647,10 @@ async fn destination_task(
     let mut flushing = false;
 
     loop {
-        let mut buf = ReadBuf::new(&mut read_buf);
-
-        // All branches return an Action value, deferring stream/buf access
+        // All branches return an Action value, deferring stream access
         // to after the select block where all future borrows are released.
         enum Action {
-            Read(io::Result<()>),
+            Read(io::Result<PacketBuffer>),
             Write(Option<QueuedPacket>),
             Written(io::Result<()>),
             Timeout,
@@ -622,10 +672,7 @@ async fn destination_task(
                     return Poll::Ready(Action::Written(result));
                 }
             }
-            if let Poll::Ready(result) = Pin::new(&mut *stream).poll_read_message(cx, &mut buf) {
-                return Poll::Ready(Action::Read(result));
-            }
-            Poll::Pending
+            poll_read_datagram(Pin::new(&mut *stream), cx).map(Action::Read)
         });
         let action = tokio::select! {
             action = io => action,
@@ -635,12 +682,13 @@ async fn destination_task(
         };
 
         match action {
-            Action::Read(Ok(())) => {
-                let len = buf.filled().len();
+            Action::Read(Ok(payload)) => {
+                let len = payload.len();
                 if len == 0 && stream.read_message_eof_on_empty() {
                     break;
                 }
                 sleep.as_mut().reset(Instant::now() + idle_timeout);
+                flow.received();
 
                 debug!(
                     "[TunUdpSession {}] Response from {}: {} bytes",
@@ -648,17 +696,13 @@ async fn destination_task(
                 );
 
                 // Buffered proxy frames can fill the queue before its consumer runs.
-                // Reserves capacity before copying, retaining at most the current read.
+                // At most the current read waits for capacity.
                 let Ok(Ok(permit)) =
                     tokio::time::timeout(WRITE_TIMEOUT, response_tx.reserve()).await
                 else {
                     break;
                 };
-                permit.send((
-                    PacketBuffer::copy_from_slice(buf.filled()),
-                    source_addr,
-                    peer_addr,
-                ));
+                permit.send((payload, source_addr, peer_addr));
             }
             Action::Read(Err(e)) => {
                 debug!(
@@ -669,6 +713,7 @@ async fn destination_task(
             }
             Action::Write(Some(packet)) => {
                 sleep.as_mut().reset(Instant::now() + idle_timeout);
+                flow.sent();
                 write_timeout.as_mut().reset(Instant::now() + WRITE_TIMEOUT);
                 pending = Some(packet);
                 flushing = false;

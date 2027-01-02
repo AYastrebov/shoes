@@ -3,7 +3,6 @@ use crate::async_stream::{
     AsyncFlushMessage, AsyncPing, AsyncReadMessage, AsyncShutdownMessage, AsyncWriteMessage,
 };
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::task::Context;
 
 #[derive(Default)]
 struct FlushState {
@@ -64,6 +63,13 @@ impl AsyncPing for StalledFlush {
 
 impl AsyncMessageStream for StalledFlush {}
 
+/// The only flow of its own table, taking a place of `slots`.
+fn only_flow(slots: &Arc<Budget>) -> Flow {
+    Arc::new(FlowTable::new(slots.clone()))
+        .open(slots.acquire(1).unwrap())
+        .0
+}
+
 async fn buffered_xudp_replies(count: u16) -> Box<dyn AsyncMessageStream> {
     use crate::xudp::frame::{FrameMetadata, FrameOption, SessionStatus};
     use bytes::{BufMut, BytesMut};
@@ -106,7 +112,7 @@ async fn buffered_xudp_replies_survive_response_queue_backpressure() {
         buffered_xudp_replies(COUNT).await,
         write_rx,
         response_tx,
-        slots.acquire(1).unwrap(),
+        only_flow(&slots),
         Duration::from_secs(120),
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -185,7 +191,7 @@ async fn backpressured_reply_releases_destination_on_every_exit_path() {
             buffered_xudp_replies(1).await,
             write_rx,
             response_tx,
-            slots.acquire(1).unwrap(),
+            only_flow(&slots),
             Duration::from_secs(120),
         ));
         assert!(futures::poll!(task.as_mut()).is_pending());
@@ -231,7 +237,7 @@ async fn buffered_reply_bursts_share_capacity_without_losing_other_flows() {
             buffered_xudp_replies(COUNT).await,
             rx,
             responses.clone(),
-            slots.acquire(1).unwrap(),
+            only_flow(&slots),
             Duration::from_secs(120),
         ));
     }
@@ -345,7 +351,7 @@ async fn queued_fake_dns_writes_continue_polling_delayed_replies() {
         context.udp_stream(),
         rx,
         responses,
-        slots.acquire(1).unwrap(),
+        only_flow(&slots),
         Duration::from_secs(120),
     ));
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -381,7 +387,7 @@ async fn packet_permit_survives_pending_flush_and_all_termination_paths() {
             Box::new(StalledFlush(state.clone())),
             write_rx,
             response_tx,
-            slots.acquire(1).unwrap(),
+            only_flow(&slots),
             Duration::from_secs(120),
         ));
         state.entered.notified().await;
@@ -517,7 +523,7 @@ async fn empty_udp_reply_does_not_close_destination() {
     let budget = Arc::new(Budget::new(Some(64)));
     let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
     let (response_tx, mut response_rx) = mpsc::channel(RESPONSE_CHANNEL_SIZE);
-    let permit = Arc::new(Budget::new(Some(1))).acquire(1).unwrap();
+    let flow = only_flow(&Arc::new(Budget::new(Some(1))));
     let mut tasks = tokio::task::JoinSet::new();
     tasks.spawn(destination_task(
         "127.0.0.1:1234".parse().unwrap(),
@@ -525,7 +531,7 @@ async fn empty_udp_reply_does_not_close_destination() {
         Box::new(socket),
         write_rx,
         response_tx,
-        permit,
+        flow,
         Duration::from_secs(120),
     ));
     for payload in [b"".as_slice(), b"still open".as_slice()] {
@@ -552,64 +558,6 @@ async fn empty_udp_reply_does_not_close_destination() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn reply_only_sessions_expire_only_after_inactivity() {
-    let (_input, from_tun) = mpsc::channel(1);
-    let (to_tun, mut output) = mpsc::channel(1);
-    let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
-    let (reader, writer) =
-        super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
-    let mut manager = TunUdpManager::new(
-        reader,
-        writer,
-        Arc::new(ClientProxySelector::new(Vec::new())),
-        Arc::new(crate::resolver::NativeResolver::new()),
-        TunResourceLimits::default(),
-    );
-    let (tx, _rx) = mpsc::channel(1);
-    let (alive, mut closed) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        let _alive = alive;
-        std::future::pending::<()>().await;
-    });
-    let local = "10.0.0.2:1234".parse().unwrap();
-    manager.sessions.push(
-        local,
-        Session {
-            tx,
-            handle,
-            last_active: Instant::now(),
-        },
-    );
-    let responses = manager.response_tx.clone();
-    let mut tasks = tokio::task::JoinSet::new();
-    tasks.spawn(manager.run());
-    for _ in 0..12 {
-        tokio::time::advance(Duration::from_secs(30)).await;
-        responses
-            .send((
-                PacketBuffer::copy_from_slice(b""),
-                "1.1.1.1:443".parse().unwrap(),
-                local,
-            ))
-            .await
-            .unwrap();
-        output.recv().await.unwrap();
-        assert!(matches!(
-            closed.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        ));
-    }
-    tokio::time::advance(SESSION_TIMEOUT + Duration::from_secs(31)).await;
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), closed)
-            .await
-            .unwrap()
-            .is_err()
-    );
-    tasks.shutdown().await;
-}
-
 #[tokio::test]
 async fn lru_eviction_aborts_stalled_session() {
     let marker = Arc::new(());
@@ -621,8 +569,8 @@ async fn lru_eviction_aborts_stalled_session() {
             handle: tokio::spawn(async move {
                 let _marker = marker;
                 std::future::pending::<()>().await;
-            }),
-            last_active: Instant::now(),
+            })
+            .abort_handle(),
         }
     };
     let mut sessions = LruCache::new(NonZeroUsize::new(1).unwrap());
@@ -673,9 +621,12 @@ async fn split_quic_hello_is_held_until_its_server_name_is_known() {
         "10.0.0.2:1234".parse().unwrap(),
         rx,
         response_tx,
-        selector,
-        resolver,
-        slots.clone(),
+        Routes {
+            proxy_selector: selector,
+            resolver,
+        }
+        .fixed(),
+        Arc::new(FlowTable::new(slots.clone())),
         Some(2),
         Duration::from_secs(120),
     ));
@@ -776,9 +727,12 @@ async fn datagrams_other_than_a_split_hello_are_routed_at_once() {
             "10.0.0.2:1234".parse().unwrap(),
             rx,
             response_tx,
-            selector,
-            resolver.clone(),
-            Arc::new(Budget::new(None)),
+            Routes {
+                proxy_selector: selector,
+                resolver: resolver.clone(),
+            }
+            .fixed(),
+            Arc::new(FlowTable::new(Arc::new(Budget::new(None)))),
             None,
             Duration::from_secs(120),
         ));
@@ -821,12 +775,12 @@ async fn datagrams_other_than_a_split_hello_are_routed_at_once() {
     }
 }
 
-/// Sends one datagram through a real flow, then reports whether the flow is
-/// still open after `idle` of paused time.
-async fn flow_survives_idle(timeout_secs: u64, idle: u64) -> bool {
-    let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let (_input, from_tun) = mpsc::channel(1);
-    let (to_tun, _output) = mpsc::channel(1);
+/// Forwards directly, up to `flows` UDP flows at a time.
+fn limited_manager(
+    flows: usize,
+    from_tun: mpsc::Receiver<PacketBuffer>,
+    to_tun: mpsc::Sender<PacketBuffer>,
+) -> TunUdpManager {
     let (wake, _receiver) = super::super::wake::Wake::new().unwrap();
     let (reader, writer) =
         super::super::udp_handler::UdpHandler::new(from_tun, to_tun, wake).split();
@@ -837,11 +791,20 @@ async fn flow_survives_idle(timeout_secs: u64, idle: u64) -> bool {
     )
     .unwrap();
     let limits = TunResourceLimits {
-        max_udp_destinations: Some(1),
+        max_udp_destinations: Some(flows),
         ..Default::default()
     };
-    let mut manager = TunUdpManager::new(reader, writer, Arc::new(selector), resolver, limits)
-        .with_idle_timeout(Duration::from_secs(timeout_secs));
+    TunUdpManager::new(reader, writer, Arc::new(selector), resolver, limits)
+}
+
+/// Sends one datagram through a real flow, then reports whether the flow is
+/// still open after `idle` of paused time.
+async fn flow_survives_idle(timeout_secs: u64, idle: u64) -> bool {
+    let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let (_input, from_tun) = mpsc::channel(1);
+    let (to_tun, _output) = mpsc::channel(1);
+    let mut manager =
+        limited_manager(1, from_tun, to_tun).with_idle_timeout(Duration::from_secs(timeout_secs));
     let slots = manager.destination_counter();
     manager.handle_packet(
         "10.0.0.2:1234".parse().unwrap(),
@@ -877,4 +840,94 @@ async fn flows_close_after_the_configured_idle_timeout() {
         assert!(flow_survives_idle(timeout, timeout - 1).await, "{timeout}");
         assert!(!flow_survives_idle(timeout, timeout + 1).await, "{timeout}");
     }
+}
+
+#[tokio::test]
+async fn a_new_destination_replaces_the_silent_one_at_the_limit() {
+    // From the port that holds the only place, and from another one.
+    for second_port in [1234, 1235] {
+        let (_input, from_tun) = mpsc::channel(1);
+        let (to_tun, _output) = mpsc::channel(1);
+        let mut manager = limited_manager(1, from_tun, to_tun);
+        let slots = manager.destination_counter();
+        for port in [1234, second_port] {
+            let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            manager.handle_packet(
+                ([10, 0, 0, 2], port).into(),
+                remote.local_addr().unwrap(),
+                PacketBuffer::copy_from_slice(b"ping"),
+            );
+            let mut buf = [0; 16];
+            tokio::time::timeout(Duration::from_secs(5), remote.recv_from(&mut buf))
+                .await
+                .expect("the flow was refused")
+                .unwrap();
+            assert_eq!(slots.snapshot().active, 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_session_ends_with_its_last_flow() {
+    let (_input, from_tun) = mpsc::channel(1);
+    let (to_tun, _output) = mpsc::channel(1);
+    let mut manager = limited_manager(1, from_tun, to_tun);
+    let remote = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut send = |port: u16| {
+        manager.handle_packet(
+            ([10, 0, 0, 2], port).into(),
+            remote.local_addr().unwrap(),
+            PacketBuffer::copy_from_slice(b"ping"),
+        );
+    };
+    send(1234);
+    remote.recv_from(&mut [0; 16]).await.unwrap();
+    // Takes the only place, so the first session is left without a flow.
+    send(1235);
+    let ended = tokio::time::timeout(Duration::from_secs(5), manager.session_tasks.join_next())
+        .await
+        .expect("the session outlived its flow")
+        .unwrap();
+    manager.session_ended(ended);
+    assert_eq!(manager.sessions.len(), 1);
+    assert!(manager.sessions.contains(&([10, 0, 0, 2], 1235).into()));
+}
+
+#[tokio::test]
+async fn a_flow_in_use_keeps_its_place_at_the_limit() {
+    let (_input, from_tun) = mpsc::channel(1);
+    let (to_tun, _output) = mpsc::channel(1);
+    let mut manager = limited_manager(2, from_tun, to_tun);
+    let mut buf = [0; 16];
+    let local = "10.0.0.2:1234".parse().unwrap();
+    let call = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut sources = Vec::new();
+    for _ in 0..2 {
+        manager.handle_packet(
+            local,
+            call.local_addr().unwrap(),
+            PacketBuffer::copy_from_slice(b"ping"),
+        );
+        let (_, source) = call.recv_from(&mut buf).await.unwrap();
+        call.send_to(b"pong", source).await.unwrap();
+        manager.response_rx.recv().await.unwrap();
+        sources.push(source);
+    }
+    for _ in 0..4 {
+        let other = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        manager.handle_packet(
+            local,
+            other.local_addr().unwrap(),
+            PacketBuffer::copy_from_slice(b"ping"),
+        );
+        other.recv_from(&mut buf).await.unwrap();
+    }
+    manager.handle_packet(
+        local,
+        call.local_addr().unwrap(),
+        PacketBuffer::copy_from_slice(b"ping"),
+    );
+    sources.push(call.recv_from(&mut buf).await.unwrap().1);
+    // A flow that was closed would come back from another port.
+    assert!(sources.iter().all(|source| *source == sources[0]));
 }
