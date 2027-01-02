@@ -30,6 +30,7 @@ use crate::resources::{Budget, BudgetPermit};
 
 use super::live::Routes;
 use super::packet::PacketBuffer;
+use super::udp_flows::{Flow, FlowTable};
 use super::udp_handler::{UdpMessage, UdpReader, UdpWriter};
 
 /// Session timeout - sessions without activity are expired, later when the
@@ -70,7 +71,7 @@ pub struct TunUdpManager {
     response_rx: mpsc::Receiver<UdpMessage>,
     /// Cloned into each session, then into each destination task
     response_tx: mpsc::Sender<UdpMessage>,
-    destination_slots: Arc<Budget>,
+    flows: Arc<FlowTable>,
     destinations_per_session: Option<usize>,
     queued_bytes: Arc<Budget>,
     compact_payloads: bool,
@@ -117,7 +118,7 @@ impl Drop for Session {
 
 impl TunUdpManager {
     pub(crate) fn destination_counter(&self) -> Arc<Budget> {
-        self.destination_slots.clone()
+        self.flows.slots().clone()
     }
 
     /// Create a new TUN UDP manager.
@@ -155,7 +156,9 @@ impl TunUdpManager {
             routes,
             response_rx,
             response_tx,
-            destination_slots: Arc::new(Budget::new(limits.max_udp_destinations)),
+            flows: Arc::new(FlowTable::new(Arc::new(Budget::new(
+                limits.max_udp_destinations,
+            )))),
             destinations_per_session: limits.max_udp_destinations_per_session,
             queued_bytes: Arc::new(Budget::new(limits.max_udp_queued_bytes)),
             compact_payloads: limits.max_udp_queued_bytes.is_some(),
@@ -289,7 +292,7 @@ impl TunUdpManager {
             rx,
             self.response_tx.clone(),
             self.routes.clone(),
-            self.destination_slots.clone(),
+            self.flows.clone(),
             self.destinations_per_session,
             self.idle_timeout,
         ));
@@ -355,7 +358,7 @@ async fn session_task(
     mut rx: mpsc::Receiver<(SocketAddr, QueuedPacket)>,
     response_tx: mpsc::Sender<UdpMessage>,
     mut routes: watch::Receiver<Routes>,
-    destination_slots: Arc<Budget>,
+    flows: Arc<FlowTable>,
     destinations_per_session: Option<usize>,
     idle_timeout: Duration,
 ) {
@@ -390,7 +393,7 @@ async fn session_task(
                     if !pending.probe.needs_more(&pending.routes.proxy_selector) {
                         let pending = probing.remove(&dest).unwrap();
                         let opened = open_destination(
-                            peer_addr, &dest, pending, &response_tx,
+                            peer_addr, &dest, pending, &flows, &response_tx,
                             idle_timeout,
                         )
                         .await;
@@ -421,7 +424,7 @@ async fn session_task(
                     {
                         continue;
                     }
-                    let Some(permit) = destination_slots.acquire(1) else {
+                    let Some(permit) = flows.admit().await else {
                         continue;
                     };
                     let routes = routes.borrow().clone();
@@ -450,7 +453,7 @@ async fn session_task(
                         continue;
                     }
                     let opened = open_destination(
-                        peer_addr, &dest, pending, &response_tx,
+                        peer_addr, &dest, pending, &flows, &response_tx,
                         idle_timeout,
                     )
                     .await;
@@ -494,7 +497,7 @@ async fn session_task(
                 for dest in expired {
                     let pending = probing.remove(&dest).unwrap();
                     let opened = open_destination(
-                        peer_addr, &dest, pending, &response_tx,
+                        peer_addr, &dest, pending, &flows, &response_tx,
                         idle_timeout,
                     )
                     .await;
@@ -540,6 +543,7 @@ async fn open_destination(
     peer_addr: SocketAddr,
     dest: &NetLocation,
     pending: Probing,
+    flows: &Arc<FlowTable>,
     response_tx: &mpsc::Sender<UdpMessage>,
     idle_timeout: Duration,
 ) -> Option<DestinationEntry> {
@@ -575,15 +579,25 @@ async fn open_destination(
     let source_addr = dest.to_socket_addr_nonblocking()?;
 
     let (write_tx, write_rx) = mpsc::channel(CHANNEL_SIZE);
-    let handle = crate::network_tasks::spawn(destination_task(
+    let (flow, closed) = flows.open(permit);
+    let task = destination_task(
         peer_addr,
         source_addr,
         stream,
         write_rx,
         response_tx.clone(),
-        permit,
+        flow,
         idle_timeout,
-    ));
+    );
+    let handle = crate::network_tasks::spawn(async move {
+        tokio::select! {
+            _ = task => {}
+            _ = closed => debug!(
+                "[TunUdpSession {}] Closed {} for a new destination",
+                peer_addr, source_addr
+            ),
+        }
+    });
 
     debug!(
         "[TunUdpSession {}] Created destination task for {}",
@@ -610,7 +624,7 @@ async fn destination_task(
     mut stream: Box<dyn AsyncMessageStream>,
     mut write_rx: mpsc::Receiver<QueuedPacket>,
     response_tx: mpsc::Sender<UdpMessage>,
-    _permit: BudgetPermit,
+    mut flow: Flow,
     idle_timeout: Duration,
 ) {
     let mut read_buf = vec![0u8; 65535];
@@ -668,6 +682,7 @@ async fn destination_task(
                     break;
                 }
                 sleep.as_mut().reset(Instant::now() + idle_timeout);
+                flow.received();
 
                 debug!(
                     "[TunUdpSession {}] Response from {}: {} bytes",
@@ -696,6 +711,7 @@ async fn destination_task(
             }
             Action::Write(Some(packet)) => {
                 sleep.as_mut().reset(Instant::now() + idle_timeout);
+                flow.sent();
                 write_timeout.as_mut().reset(Instant::now() + WRITE_TIMEOUT);
                 pending = Some(packet);
                 flushing = false;

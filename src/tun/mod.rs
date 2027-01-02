@@ -37,6 +37,7 @@ mod tcp_stack_direct;
 #[cfg(test)]
 mod tcp_tests;
 mod tun_server;
+mod udp_flows;
 pub(crate) mod udp_handler;
 pub(crate) mod udp_manager;
 

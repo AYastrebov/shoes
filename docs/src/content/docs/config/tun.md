@@ -78,6 +78,15 @@ holds a socket or stream, a 64 KiB read buffer and its place in any
 server, or a NAT on the path, may drop an idle flow sooner. A reload that changes
 the value closes open flows, and new flows use the new value.
 
+At `max_udp_destinations` a new flow takes the place of an open one: the one
+silent for longest among those whose client has not sent again after a reply, as
+with connection tracking. Flows that go on in both directions are closed for a new
+one only once they hold more than three quarters of the limit, again the longest
+silent first. Set this limit where clients share the process file descriptor
+limit: without it, one client that contacts thousands of addresses can take every
+descriptor, and no TCP connection opens until those flows idle away.
+`max_udp_destinations_per_session` still refuses the flow.
+
 UDP replies wait for capacity in the bounded response and TUN-output queues
 rather than dropping packets when a burst briefly fills either queue. Upload
 queues hold up to 128 packets per stage (TUN ingress, source session, and
