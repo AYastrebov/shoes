@@ -9,11 +9,13 @@ use rustc_hash::FxHashMap;
 use super::context::{DnsContext, FakeDnsResolver};
 use super::fake_ip::HttpsRecords;
 use super::fake_ip::{FakeIpOptions, FakeIpPool};
+use super::health;
 use super::hosts::HostsResolver;
 use super::https_records::SuppressHttpsRecords;
 use super::real_only;
 use super::system::SystemResolver;
 use crate::config::{ExpandedDnsGroup, ExpandedDnsSpec, GlobalLimits, ResolvedDnsConfig};
+use crate::control::health::Fault;
 use crate::dns::composite_resolver::CompositeResolver;
 use crate::dns::hickory_resolver::{HickoryResolver, HickoryResolverOptions};
 use crate::dns::parsed::{ParsedDnsServer, ParsedDnsServerEntry, ParsedDnsUrl};
@@ -96,6 +98,7 @@ pub struct DnsRegistry {
     default_resolver: Option<Arc<dyn Resolver>>,
     forbidden: Arc<[IpNetwork]>,
     pools: FxHashMap<String, PoolState>,
+    faults: std::collections::BTreeMap<String, Arc<Fault>>,
 }
 
 impl DnsRegistry {
@@ -199,6 +202,7 @@ impl DnsRegistry {
             default_resolver: None,
             forbidden: Arc::from([]),
             pools: FxHashMap::default(),
+            faults: Default::default(),
         }
     }
 
@@ -219,6 +223,14 @@ impl DnsRegistry {
     /// Get a resolver by group name, returns None if not found.
     pub fn get_by_name(&self, name: &str) -> Option<Arc<dyn Resolver>> {
         self.groups.get(name).cloned()
+    }
+
+    /// Every group with servers of its own, by name, with whether they answer.
+    pub(crate) fn faults(&self) -> Vec<(String, Arc<Fault>)> {
+        self.faults
+            .iter()
+            .map(|(name, fault)| (name.clone(), fault.clone()))
+            .collect()
     }
 
     pub(crate) fn forbidden_ranges(&self) -> &[IpNetwork] {
@@ -324,7 +336,7 @@ fn build_native_bootstrap(
         2,  // Default attempts for bootstrap
     );
     Ok(real_only(
-        build_resolver_with_limits(vec![entry], limits, forbidden.clone())?,
+        build_resolver_with_limits(vec![entry], limits, forbidden.clone(), &Default::default())?,
         forbidden.clone(),
     ))
 }
@@ -573,6 +585,7 @@ async fn try_build_hickory_pool_from_plans(
 
 async fn build_hickory_resolver_group(
     plans: &[HickoryResolverPlan],
+    fault: &Arc<Fault>,
 ) -> std::io::Result<Arc<dyn Resolver>> {
     if plans.is_empty() {
         return Err(std::io::Error::other(
@@ -581,12 +594,12 @@ async fn build_hickory_resolver_group(
     }
 
     if let Some(pooled) = try_build_hickory_pool_from_plans(plans).await? {
-        return Ok(pooled);
+        return Ok(health::server(pooled, fault));
     }
 
     let mut resolvers = Vec::with_capacity(plans.len());
     for plan in plans {
-        resolvers.push(plan.build().await?);
+        resolvers.push(health::server(plan.build().await?, fault));
     }
 
     if resolvers.len() == 1 {
@@ -702,13 +715,19 @@ fn server_to_ns_config(
 /// into a single hickory resolver instead of using CompositeResolver.
 #[cfg(test)]
 pub fn build_resolver(entries: Vec<ParsedDnsServerEntry>) -> std::io::Result<Arc<dyn Resolver>> {
-    build_resolver_with_limits(entries, crate::resources::limits(), Arc::from([]))
+    build_resolver_with_limits(
+        entries,
+        crate::resources::limits(),
+        Arc::from([]),
+        &Default::default(),
+    )
 }
 
 fn build_resolver_with_limits(
     entries: Vec<ParsedDnsServerEntry>,
     limits: GlobalLimits,
     forbidden: Arc<[IpNetwork]>,
+    fault: &Arc<Fault>,
 ) -> std::io::Result<Arc<dyn Resolver>> {
     if entries.is_empty() {
         return Err(std::io::Error::other("no DNS servers configured"));
@@ -716,7 +735,7 @@ fn build_resolver_with_limits(
 
     // Try to pool all hickory-backed entries into one resolver.
     if let Some(pooled) = try_build_hickory_pool(&entries, limits)? {
-        return Ok(pooled);
+        return Ok(health::server(pooled, fault));
     }
 
     // Fallback: build individual resolvers and composite them.
@@ -757,7 +776,7 @@ fn build_resolver_with_limits(
             )?,
         };
 
-        resolvers.push(resolver);
+        resolvers.push(health::server(resolver, fault));
     }
 
     if resolvers.len() == 1 {
@@ -950,7 +969,21 @@ pub async fn build_dns_registry_for_runtime(
         let resolver = if group.use_default_resolver {
             registry.get_or_create_default()
         } else {
-            build_resolver_from_specs(&group.specs, &registry, &group.name, &mut bootstraps).await?
+            // Kept across reloads: new servers have not answered yet either.
+            let fault = previous
+                .and_then(|previous| previous.faults.get(&group.name))
+                .cloned()
+                .unwrap_or_default();
+            let servers = build_resolver_from_specs(
+                &group.specs,
+                &registry,
+                &group.name,
+                &mut bootstraps,
+                &fault,
+            )
+            .await?;
+            registry.faults.insert(group.name.clone(), fault.clone());
+            health::group(servers, &fault)
         };
         let hosts = Arc::new(group.hosts);
         let real = real_only(
@@ -1016,6 +1049,7 @@ async fn build_resolver_from_specs(
     registry: &DnsRegistry,
     group_name: &str,
     bootstraps: &mut FxHashMap<Option<String>, Arc<dyn Resolver>>,
+    fault: &Arc<Fault>,
 ) -> std::io::Result<Arc<dyn Resolver>> {
     if specs.is_empty() {
         return Err(std::io::Error::other("no DNS servers configured"));
@@ -1041,9 +1075,11 @@ async fn build_resolver_from_specs(
     let resolver: Arc<dyn Resolver> = if !plans.is_empty() && !has_system {
         let description = group_name.to_string();
         let plans = plans.clone();
+        let fault = fault.clone();
         let factory: ResolverFactory = Arc::new(move || {
             let plans = plans.clone();
-            Box::pin(async move { build_hickory_resolver_group(&plans).await })
+            let fault = fault.clone();
+            Box::pin(async move { build_hickory_resolver_group(&plans, &fault).await })
         });
 
         let policy = RefreshPolicy {
@@ -1053,7 +1089,7 @@ async fn build_resolver_from_specs(
         let refreshing = RefreshingResolver::new(factory, policy, description).await?;
         Arc::new(refreshing)
     } else {
-        build_resolver_with_limits(entries, registry.limits, registry.forbidden.clone())?
+        build_resolver_with_limits(entries, registry.limits, registry.forbidden.clone(), fault)?
     };
     Ok(resolver)
 }

@@ -2016,6 +2016,7 @@ fn generation(catalog: Catalog, resolver: Arc<dyn Resolver>) -> Generation {
         probes: ProbeState::new(resolver, Vec::new()),
         leaf_udp_support: HashMap::new(),
         rule_sets: Default::default(),
+        health: Default::default(),
     }
 }
 

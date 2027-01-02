@@ -75,7 +75,7 @@ description: "下载、缓存、刷新和验证远程规则数据。"
 | `Bootstrapping remote rules <source>` | 开始必需的下载。 |
 | `Loaded rule source <source> (<format>, <n> bytes) in <time>` | 来源已解码。 |
 | `Remote rule cache unavailable for <source>: <error>; fetching fresh rules` | 缓存副本不可用。 |
-| `Remote rule cache not saved for <source>: <error>; validated rules remain available in memory` | 保存失败。 |
+| `Remote rule cache not saved for <source>: <error>; validated rules remain available in memory` | 保存失败。恢复后由 [`/shoes/health`](/zh-cn/routing/clash-controller/#运行状况) 报告。 |
 | `Not checked: content of remote rule set <source> (no cached copy)` | 由 `check` 和 `--dry-run` 打印。 |
 
 ## 格式与刷新

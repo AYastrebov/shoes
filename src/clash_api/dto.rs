@@ -200,6 +200,7 @@ mod tests {
             id: 1,
             leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
             rule_sets: Default::default(),
+            health: Default::default(),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
@@ -253,6 +254,7 @@ mod tests {
             id: 1,
             leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
             rule_sets: Default::default(),
+            health: Default::default(),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
@@ -299,6 +301,7 @@ mod tests {
             id: 1,
             leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
             rule_sets: Default::default(),
+            health: Default::default(),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(
@@ -347,6 +350,7 @@ mod tests {
             id: 1,
             leaf_udp_support: leaf_udp_support(&catalog).unwrap(),
             rule_sets: Default::default(),
+            health: Default::default(),
             catalog,
             rules: Vec::new(),
             probes: super::super::probes::ProbeState::new(

@@ -1259,7 +1259,9 @@ async fn test_plan_group_pools_equivalent_specs_with_distinct_runtime_objects() 
         .unwrap();
     let plans = vec![plan_a.unwrap(), plan_b.unwrap()];
 
-    let resolver = build_hickory_resolver_group(&plans).await.unwrap();
+    let resolver = build_hickory_resolver_group(&plans, &Default::default())
+        .await
+        .unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
         debug.contains("pool["),
@@ -1319,7 +1321,9 @@ async fn selector_identity_prevents_dns_pooling_of_identical_members() {
             .unwrap()
             .is_none()
     );
-    let resolver = build_hickory_resolver_group(&plans).await.unwrap();
+    let resolver = build_hickory_resolver_group(&plans, &Default::default())
+        .await
+        .unwrap();
     assert!(format!("{resolver:?}").contains("CompositeResolver"));
     assert_eq!(
         plans[0]
@@ -1393,7 +1397,9 @@ async fn test_plan_group_falls_back_for_incompatible_specs() {
         .unwrap();
     let plans = vec![plan_a.unwrap(), plan_b.unwrap()];
 
-    let resolver = build_hickory_resolver_group(&plans).await.unwrap();
+    let resolver = build_hickory_resolver_group(&plans, &Default::default())
+        .await
+        .unwrap();
     let debug = format!("{:?}", resolver);
     assert!(
         debug.contains("CompositeResolver"),

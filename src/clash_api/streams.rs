@@ -145,6 +145,7 @@ pub enum Kind {
     Memory,
     Logs,
     RuleSets,
+    Health,
 }
 
 pub struct Subscription {
@@ -163,6 +164,7 @@ impl Subscription {
             "memory" => Kind::Memory,
             "logs" => Kind::Logs,
             "shoes/rule-sets/changes" => Kind::RuleSets,
+            "shoes/health" => Kind::Health,
             _ => return Err(invalid()),
         };
         let interval: u64 = query
@@ -206,6 +208,7 @@ struct Source {
     snapshots: Arc<tokio::sync::Semaphore>,
     activated: watch::Receiver<()>,
     rule_sets_revision: Option<String>,
+    health: Option<Bytes>,
 }
 
 impl Source {
@@ -224,6 +227,7 @@ impl Source {
         Self {
             activated,
             rule_sets_revision: None,
+            health: None,
             runtime: state.runtime.clone(),
             first: true,
             last_sequence: 0,
@@ -300,6 +304,24 @@ impl Source {
                 self.rule_sets_revision = Some(revision);
                 if let Some(notice) = notice {
                     return Ok(notice);
+                }
+            },
+            Kind::Health => loop {
+                self.activated.borrow_and_update();
+                let Ok(generation) = self.runtime.generation() else {
+                    self.activated.changed().await.map_err(io::Error::other)?;
+                    continue;
+                };
+                // Watched from before the report is made, so no change falls between them.
+                let changed = generation.health.changed();
+                let report = json_bytes(&generation.health.report())?;
+                if self.health.as_ref() != Some(&report) {
+                    self.health = Some(report.clone());
+                    return Ok(report);
+                }
+                tokio::select! {
+                    result = self.activated.changed() => result.map_err(io::Error::other)?,
+                    () = changed => {}
                 }
             },
             Kind::Traffic | Kind::Memory => {

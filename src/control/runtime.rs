@@ -21,6 +21,7 @@ pub struct Generation {
     pub probes: super::probes::ProbeState,
     pub leaf_udp_support: std::collections::HashMap<String, bool>,
     pub(crate) rule_sets: super::rule_sets::RuleSets,
+    pub(crate) health: super::health::Health,
 }
 
 pub struct ControlRuntime {
@@ -421,6 +422,7 @@ mod tests {
             ),
             leaf_udp_support: Default::default(),
             rule_sets: Default::default(),
+            health: Default::default(),
         })
     }
 

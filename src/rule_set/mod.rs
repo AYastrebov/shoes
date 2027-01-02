@@ -83,6 +83,9 @@ pub(crate) struct MemorySource {
     retained_bytes: usize,
     pub(crate) digest: blake3::Hash,
     pub(crate) updated: std::time::Instant,
+    /// Set while the cache does not hold the content; shared with later content
+    /// of the same source.
+    pub(crate) unsaved: Arc<crate::control::health::Fault>,
 }
 
 impl MemorySource {
@@ -981,6 +984,7 @@ pub(crate) fn load_memory<C>(
         predicate,
         digest,
         updated: std::time::Instant::now(),
+        unsaved: Default::default(),
     })
 }
 

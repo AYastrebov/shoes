@@ -2647,3 +2647,155 @@ async fn rule_set_ranges_are_reported_and_every_change_is_announced() {
     process.signal(libc::SIGTERM);
     assert!(process.exit().await.success());
 }
+
+#[tokio::test]
+async fn health_reports_silent_dns_servers_and_unsaved_rules_once_per_transition() {
+    async fn connect(inbound: SocketAddr, name: &str) {
+        let mut stream = TcpStream::connect(inbound).await.unwrap();
+        let mut request = vec![5, 1, 0, 5, 1, 0, 3, name.len() as u8];
+        request.extend(name.as_bytes());
+        request.extend(443u16.to_be_bytes());
+        stream.write_all(&request).await.unwrap();
+        // No name resolves, so the connection fails once the lookup is over.
+        let _ = timeout(Duration::from_secs(8), stream.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap();
+    }
+    async fn nothing_new(health: &mut hyper_tungstenite::WebSocketStream<TcpStream>) {
+        let message = timeout(Duration::from_millis(300), health.next()).await;
+        assert!(message.is_err(), "{message:?}");
+    }
+
+    let directory = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    let config = directory.path().join("config.yaml");
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_address = origin.local_addr().unwrap();
+    let _origin = AbortOnDropHandle::new(tokio::spawn(async move {
+        let body = r#"{"version":1,"rules":[{"ip_cidr":["192.0.2.0/24"]}]}"#;
+        loop {
+            let (mut stream, _) = origin.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+        }
+    }));
+    // Answers every query with NXDOMAIN while it is not silent.
+    let dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns_address = dns.local_addr().unwrap();
+    let silent = Arc::new(AtomicBool::new(false));
+    let muted = silent.clone();
+    let _dns = AbortOnDropHandle::new(tokio::spawn(async move {
+        let mut query = [0; 512];
+        loop {
+            let (length, peer) = dns.recv_from(&mut query).await.unwrap();
+            if !muted.load(Ordering::Relaxed) {
+                query[2] |= 0x80;
+                query[3] = 0x83;
+                dns.send_to(&query[..length], peer).await.unwrap();
+            }
+        }
+    }));
+
+    let (controller, inbound, dead) = (
+        available_address(),
+        available_address(),
+        available_address(),
+    );
+    let write = |rule_interval: &str| {
+        std::fs::write(
+            &config,
+            json!([
+                {"clash_api_address":controller.to_string(),"secret":SECRET},
+                {"global_settings":{"rule_cache_dir":"./cache"}},
+                // The second server refuses every connection, so the lookup of a
+                // missing name ends with its error.
+                {"dns_group":"main","dns_servers":[
+                    {"url":format!("udp://{dns_address}"),"timeout_secs":1},
+                    {"url":format!("https://{dead}/SECRET-PATH"),"timeout_secs":2}
+                ]},
+                {"address":inbound.to_string(),"protocol":{"type":"socks"},"dns":{"servers":"main"},"rules":[
+                    {"name":"remote-list",
+                     "url":format!("http://{origin_address}/SECRET-PATH/list.json?token=SECRETTOKEN"),
+                     "path":"cache/rules.json","update_interval":rule_interval,
+                     "download":{"client_chain":"direct","bootstrap_url":"system"},
+                     "action":"block"},
+                    {"masks":"0.0.0.0/0","action":"allow"}
+                ]}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    };
+    write("1d");
+    let mut process = Process::start(&config, &[]);
+    process.wait_for("Servers ready").await;
+
+    let healthy = json!({"dns":[],"ruleCache":[]});
+    let failing = json!([{"name":"main","error":"connection_refused"}]);
+    let mut health = websocket_path(controller, "/shoes/health").await;
+    assert_eq!(frame(&mut health).await, healthy);
+    connect(inbound, "missing.example").await;
+    nothing_new(&mut health).await;
+
+    // One message for the outage, whatever the number of queries.
+    silent.store(true, Ordering::Relaxed);
+    connect(inbound, "first.example").await;
+    assert_eq!(
+        frame(&mut health).await,
+        json!({"dns":failing,"ruleCache":[]})
+    );
+    connect(inbound, "second.example").await;
+    nothing_new(&mut health).await;
+
+    // A reload keeps the state, and a later subscriber gets it first.
+    let cached = directory.path().join("cache/rules.json");
+    std::fs::remove_file(&cached).unwrap();
+    std::fs::create_dir(&cached).unwrap();
+    write("1s");
+    process.wait_for("Servers ready").await;
+    let unsaved = frame(&mut health).await;
+    assert_eq!(unsaved["dns"], failing);
+    assert_eq!(unsaved["ruleCache"].as_array().unwrap().len(), 1);
+    assert_eq!(unsaved["ruleCache"][0]["name"], "remote-list");
+    let mut stream = TcpStream::connect(controller).await.unwrap();
+    stream
+        .write_all(format!("GET /shoes/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {SECRET}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut received = String::new();
+    timeout(Duration::from_secs(3), async {
+        while !received.contains("}]}\n") {
+            let mut bytes = [0; 1024];
+            let length = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(length, 0, "{received}");
+            received.push_str(std::str::from_utf8(&bytes[..length]).unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    assert!(received.contains(&unsaved.to_string()), "{received}");
+    assert!(!received.contains("SECRET"), "{received}");
+
+    std::fs::remove_dir(&cached).unwrap();
+    assert_eq!(
+        frame(&mut health).await,
+        json!({"dns":failing,"ruleCache":[]})
+    );
+    assert!(cached.is_file());
+
+    silent.store(false, Ordering::Relaxed);
+    connect(inbound, "third.example").await;
+    assert_eq!(frame(&mut health).await, healthy);
+
+    let stream = TcpStream::connect(controller).await.unwrap();
+    let (status, _, _) = request_io(stream, "GET", "/shoes/health", Value::Null, &[]).await;
+    assert_eq!(status, 401);
+    process.signal(libc::SIGTERM);
+    assert!(process.exit().await.success());
+}

@@ -45,20 +45,26 @@ pub enum ReloadStage {
 
 impl ReloadError {
     pub fn new(stage: ReloadStage, error: &io::Error) -> Self {
-        use io::ErrorKind;
-        let kind = match error.kind() {
-            ErrorKind::InvalidInput => "invalid_input",
-            ErrorKind::InvalidData => "invalid_data",
-            ErrorKind::NotFound => "not_found",
-            ErrorKind::PermissionDenied => "permission_denied",
-            ErrorKind::AlreadyExists => "already_exists",
-            ErrorKind::AddrInUse => "address_in_use",
-            ErrorKind::AddrNotAvailable => "address_not_available",
-            ErrorKind::TimedOut => "timed_out",
-            ErrorKind::Unsupported => "unsupported",
-            _ => "other",
-        };
-        Self { stage, kind }
+        Self {
+            stage,
+            kind: error_kind(error),
+        }
+    }
+}
+
+pub(crate) fn error_kind(error: &io::Error) -> &'static str {
+    use io::ErrorKind;
+    match error.kind() {
+        ErrorKind::InvalidInput => "invalid_input",
+        ErrorKind::InvalidData => "invalid_data",
+        ErrorKind::NotFound => "not_found",
+        ErrorKind::PermissionDenied => "permission_denied",
+        ErrorKind::AlreadyExists => "already_exists",
+        ErrorKind::AddrInUse => "address_in_use",
+        ErrorKind::AddrNotAvailable => "address_not_available",
+        ErrorKind::TimedOut => "timed_out",
+        ErrorKind::Unsupported => "unsupported",
+        _ => "other",
     }
 }
 
