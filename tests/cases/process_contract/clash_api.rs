@@ -915,6 +915,55 @@ async fn selectors_change_real_traffic_and_restore_after_restart() {
 }
 
 #[tokio::test]
+async fn traffic_totals_by_chain_outlive_connections_and_reloads() {
+    let mut fixture = Fixture::new().await;
+    let mut process = fixture.start().await;
+    let traffic = async |address| api(address, "GET", "/shoes/traffic", Value::Null).await;
+    assert_eq!(
+        traffic(fixture.api).await,
+        (200, json!({"uploadTotal":0,"downloadTotal":0,"chains":[]}))
+    );
+    drop(flow(fixture.entry, b'E').await);
+    timeout(Duration::from_secs(3), async {
+        while api(fixture.api, "GET", "/connections", Value::Null).await.1["connections"]
+            != json!([])
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fixture.select("west").await;
+    let _open = flow(fixture.entry, b'W').await;
+    assert_eq!(
+        traffic(fixture.api).await.1,
+        json!({"uploadTotal":8,"downloadTotal":8,"chains":[
+            {"chains":["east","outbound"],"upload":4,"download":4},
+            {"chains":["west","outbound"],"upload":4,"download":4}
+        ]})
+    );
+
+    let group = fixture.outbound_mut();
+    group["default"] = json!("north");
+    group["client_chains"][0]["chain"][0]["name"] = json!("north");
+    fixture.write();
+    process.signal(libc::SIGHUP);
+    process.wait_for("Servers ready").await;
+    let _reopened = flow(fixture.entry, b'W').await;
+    fixture.select("north").await;
+    let _renamed = flow(fixture.entry, b'E').await;
+    assert_eq!(
+        traffic(fixture.api).await.1,
+        json!({"uploadTotal":16,"downloadTotal":16,"chains":[
+            {"chains":["east","outbound"],"upload":4,"download":4},
+            {"chains":["north","outbound"],"upload":4,"download":4},
+            {"chains":["west","outbound"],"upload":8,"download":8}
+        ]})
+    );
+    fixture.stop(&mut process).await;
+}
+
+#[tokio::test]
 async fn chain_choices_route_probe_and_restore_as_whole_paths() {
     let mut fixture = Fixture::new().await;
     let (reservation, prefix) = reserve_address();
