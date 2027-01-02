@@ -3,7 +3,6 @@ use crate::async_stream::{
     AsyncFlushMessage, AsyncPing, AsyncReadMessage, AsyncShutdownMessage, AsyncWriteMessage,
 };
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::task::Context;
 
 #[derive(Default)]
 struct FlushState {

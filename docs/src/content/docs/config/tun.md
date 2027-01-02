@@ -73,10 +73,10 @@ connection count applies. These limits are separate from
 flow, one source address and port talking to one destination, is closed after
 this many seconds without a datagram in either direction; the next datagram opens
 a new one. The default is 120 and the accepted range is 1 to 86,400. An open flow
-holds a socket or stream, a 64 KiB read buffer and its place in any
-`max_udp_destinations` limit, so longer timeouts retain more memory. The proxy
-server, or a NAT on the path, may drop an idle flow sooner. A reload that changes
-the value closes open flows, and new flows use the new value.
+holds a socket or stream and its place in any `max_udp_destinations` limit, so
+longer timeouts retain more memory. The proxy server, or a NAT on the path, may
+drop an idle flow sooner. A reload that changes the value closes open flows, and
+new flows use the new value.
 
 At `max_udp_destinations` a new flow takes the place of an open one: the one
 silent for longest among those whose client has not sent again after a reply, as

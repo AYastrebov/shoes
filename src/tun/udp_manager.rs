@@ -5,13 +5,14 @@
 //! via channel. This eliminates the busy-polling loop that previously caused
 //! CPU runaway under high-churn UDP workloads.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -614,6 +615,24 @@ async fn open_destination(
     })
 }
 
+thread_local! {
+    /// The largest datagram, for the one read a thread polls at a time. A buffer
+    /// in every flow would hold 64 KiB for each address a client ever tried.
+    static READ_BUFFER: RefCell<Box<[u8]>> = RefCell::new(vec![0; 65535].into());
+}
+
+fn poll_read_datagram(
+    stream: Pin<&mut dyn AsyncMessageStream>,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<PacketBuffer>> {
+    READ_BUFFER.with_borrow_mut(|buffer| {
+        let mut buf = ReadBuf::new(buffer);
+        stream
+            .poll_read_message(cx, &mut buf)
+            .map_ok(|()| PacketBuffer::copy_from_slice(buf.filled()))
+    })
+}
+
 /// Per-destination task. Owns the proxy stream exclusively, handling both
 /// reads (blocking) and writes (via channel). Self-terminates after
 /// `idle_timeout` of inactivity. Sends responses directly to the
@@ -627,7 +646,6 @@ async fn destination_task(
     mut flow: Flow,
     idle_timeout: Duration,
 ) {
-    let mut read_buf = vec![0u8; 65535];
     let sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(sleep);
     let write_timeout = tokio::time::sleep(WRITE_TIMEOUT);
@@ -636,12 +654,10 @@ async fn destination_task(
     let mut flushing = false;
 
     loop {
-        let mut buf = ReadBuf::new(&mut read_buf);
-
-        // All branches return an Action value, deferring stream/buf access
+        // All branches return an Action value, deferring stream access
         // to after the select block where all future borrows are released.
         enum Action {
-            Read(io::Result<()>),
+            Read(io::Result<PacketBuffer>),
             Write(Option<QueuedPacket>),
             Written(io::Result<()>),
             Timeout,
@@ -663,10 +679,7 @@ async fn destination_task(
                     return Poll::Ready(Action::Written(result));
                 }
             }
-            if let Poll::Ready(result) = Pin::new(&mut *stream).poll_read_message(cx, &mut buf) {
-                return Poll::Ready(Action::Read(result));
-            }
-            Poll::Pending
+            poll_read_datagram(Pin::new(&mut *stream), cx).map(Action::Read)
         });
         let action = tokio::select! {
             action = io => action,
@@ -676,8 +689,8 @@ async fn destination_task(
         };
 
         match action {
-            Action::Read(Ok(())) => {
-                let len = buf.filled().len();
+            Action::Read(Ok(payload)) => {
+                let len = payload.len();
                 if len == 0 && stream.read_message_eof_on_empty() {
                     break;
                 }
@@ -690,17 +703,13 @@ async fn destination_task(
                 );
 
                 // Buffered proxy frames can fill the queue before its consumer runs.
-                // Reserves capacity before copying, retaining at most the current read.
+                // At most the current read waits for capacity.
                 let Ok(Ok(permit)) =
                     tokio::time::timeout(WRITE_TIMEOUT, response_tx.reserve()).await
                 else {
                     break;
                 };
-                permit.send((
-                    PacketBuffer::copy_from_slice(buf.filled()),
-                    source_addr,
-                    peer_addr,
-                ));
+                permit.send((payload, source_addr, peer_addr));
             }
             Action::Read(Err(e)) => {
                 debug!(
