@@ -446,9 +446,9 @@ Buffers reserve at most 8 KiB each, 2 MiB in aggregate, excluding allocator/RSS
 overhead and snapshot copies/JSON. Closing or abandoning a connection releases
 its buffer when its last reader finishes. The budget is shared across reloads.
 With notes disabled, no note buffers or resolver wrappers are allocated.
-When enabled, notes add setup work and snapshot copying/serialization: the
-controller samples every second even without subscribers; HTTP requests and
-custom-interval WebSocket subscriptions can request additional snapshots.
+When enabled, notes add setup work and snapshot copying/serialization. WebSocket
+subscriptions with the default interval share a snapshot made every second while
+there are any; each HTTP request and custom-interval subscription makes its own.
 
 Delay tests send HTTP HEAD through actual outbounds, verify HTTPS certificates,
 and never follow redirects. A leaf test is standalone, not a test of every chain

@@ -1893,6 +1893,39 @@ async fn shared_rates_live_connection_snapshots_and_ndjson_streams() {
 }
 
 #[tokio::test]
+async fn samples_stay_current_while_connection_subscribers_come_and_go() {
+    let mut fixture = Fixture::new().await;
+    let mut process = fixture.start().await;
+    let mut live = flow(fixture.entry, b'E').await;
+    for total in [8, 12] {
+        check_flow(&mut live, b'E').await;
+        // Longer than a sampling interval, with no subscriber of any kind.
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let mut rates = websocket_path(fixture.api, "/traffic").await;
+        let rate = frame(&mut rates).await;
+        assert_eq!(
+            (&rate["upTotal"], &rate["downTotal"]),
+            (&json!(total), &json!(total))
+        );
+        assert_eq!((&rate["up"], &rate["down"]), (&json!(0), &json!(0)));
+
+        let mut connections = websocket_path(fixture.api, "/connections").await;
+        let first = timeout(Duration::from_millis(900), frame(&mut connections))
+            .await
+            .unwrap();
+        assert_eq!(first["connections"][0]["upload"], total);
+        assert!(first["memory"].as_u64().unwrap() > 0);
+        for _ in 0..2 {
+            let shared = timeout(Duration::from_millis(1900), frame(&mut connections))
+                .await
+                .unwrap();
+            assert_eq!(shared["connections"][0]["upload"], total);
+        }
+    }
+    fixture.stop(&mut process).await;
+}
+
+#[tokio::test]
 async fn failed_save_keeps_routing_and_streams_real_logs_in_both_formats() {
     let mut fixture = Fixture::new().await;
     let mut process = fixture.start().await;
